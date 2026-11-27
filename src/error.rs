@@ -136,6 +136,25 @@ pub enum Error {
     #[error("connection capacity exceeded")]
     Capacity,
 
+    /// The encoded control frame exceeds `MAX_FRAME_LEN`. Detected before any
+    /// byte is queued, so the connection and other calls are unaffected.
+    #[error("control frame of {len} bytes exceeds the {limit}-byte limit")]
+    FrameTooLarge { len: usize, limit: usize },
+
+    /// The local deadline expired. If the request was queued, its ID stays
+    /// reserved until a late reply drains it or the connection closes.
+    #[error("request timed out")]
+    Timeout,
+
+    /// The negotiated `hello` grants do not include this operation. Checked
+    /// locally before enqueue; core still authorizes every request it receives.
+    #[error("operation not granted: {operation}")]
+    Denied { operation: String },
+
+    /// Invalid connection configuration or API use, rejected locally.
+    #[error("invalid SDK usage: {0}")]
+    Usage(&'static str),
+
     #[error("pipe I/O error: {0}")]
     PipeIo(#[source] Arc<io::Error>),
 }

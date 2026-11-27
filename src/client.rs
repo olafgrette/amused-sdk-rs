@@ -1,18 +1,21 @@
 //! Duplex Unix-socket client and provider connection for AMuseD Phase 2.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -22,10 +25,16 @@ use crate::rpc::{
     format_peer_id, parse_prefixed_id, HelloResult, InvokeRequest, JsonRpcMessage, Notification,
     ProviderDescription, Role, TransferOpenParams, TransferOpenResult, PROTOCOL_VERSION,
 };
-use crate::wire::{self, PipeDirection, RawFrame};
+use crate::wire::{self, PipeDirection, RawFrame, MAX_FRAME_LEN};
 
 const MAX_PENDING_CALLS: usize = 64;
 const MAX_CALLBACKS: usize = 64;
+
+/// JSON-RPC error code the SDK returns when every callback slot is in use.
+pub const BUSY_ERROR_CODE: i64 = -32000;
+/// JSON-RPC error code for an internal callback failure: a handler panic or a
+/// response that does not fit in one control frame.
+pub const INTERNAL_ERROR_CODE: i64 = -32603;
 
 /// Boxed `Send` future returned by `Provider` methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -57,8 +66,17 @@ pub struct ClientConfig {
     /// Maximum number of in-flight outbound requests tracked on this connection.
     pub max_pending_requests: usize,
     /// Maximum number of concurrent incoming provider callback tasks (`describe`/`invoke`).
+    /// A request beyond this limit gets a `BUSY_ERROR_CODE` reply.
     pub max_concurrent_callbacks: usize,
+    /// Time allowed to enqueue and receive a reply for an RPC or transfer open.
+    pub request_timeout: Duration,
     /// Optional channel receiving incoming notifications (non-blocking `try_send`).
+    ///
+    /// The reader never waits for this receiver. If the channel is full, the SDK
+    /// drops its sender, so the receiver sees the end of the stream after the
+    /// buffered items, and [`Client::notifications_interrupted`] returns true.
+    /// RPC traffic continues. Do not keep other clones of this sender, or the
+    /// receiver cannot observe the interruption.
     pub notification_tx: Option<mpsc::Sender<Notification>>,
 }
 
@@ -70,6 +88,7 @@ impl Default for ClientConfig {
             write_queue_capacity: 64,
             max_pending_requests: MAX_PENDING_CALLS,
             max_concurrent_callbacks: MAX_CALLBACKS,
+            request_timeout: Duration::from_secs(30),
             notification_tx: None,
         }
     }
@@ -114,8 +133,7 @@ impl OpenedTransfer {
 /// and closes its FD so no descriptor leaks.
 pub struct PendingTransferOpen {
     id: String,
-    rx: oneshot::Receiver<Result<OpenedTransfer, Error>>,
-    state: Arc<SharedState>,
+    response: BoxFuture<'static, Result<OpenedTransfer, Error>>,
 }
 
 impl PendingTransferOpen {
@@ -129,17 +147,79 @@ impl Future for PendingTransferOpen {
     type Output = Result<OpenedTransfer, Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.rx).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(res)) => Poll::Ready(res),
-            Poll::Ready(Err(_)) => Poll::Ready(Err(self.state.terminal_or_closed())),
-        }
+        self.response.as_mut().poll(cx)
     }
 }
 
+/// One encoded control frame. Encoding and the size check happen before the
+/// frame enters the queue, so the writer never starts a frame it cannot finish
+/// for size reasons. The client never sends descriptors.
 struct OutboundFrame {
-    value: Value,
-    fd: Option<OwnedFd>,
+    bytes: Vec<u8>,
+}
+
+fn frame_too_large(len: usize) -> Error {
+    Error::FrameTooLarge {
+        len,
+        limit: MAX_FRAME_LEN,
+    }
+}
+
+fn encode_value(value: &Value) -> Result<Vec<u8>, Error> {
+    wire::encode_frame(value).map_err(|err| match err {
+        WireError::InvalidFrameLength(len) => frame_too_large(len),
+        other => Error::Wire(other),
+    })
+}
+
+/// Build a request frame from pre-serialized method and params, so the large
+/// serialization happens outside the ID lock.
+fn encode_request(id: &str, method_json: &[u8], params_json: &[u8]) -> Result<Vec<u8>, Error> {
+    const HEAD: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":\"";
+    let len = HEAD.len()
+        + id.len()
+        + b"\",\"method\":".len()
+        + method_json.len()
+        + b",\"params\":".len()
+        + params_json.len()
+        + 1;
+    if len > MAX_FRAME_LEN {
+        return Err(frame_too_large(len));
+    }
+    let mut buf = Vec::with_capacity(4 + len);
+    buf.extend_from_slice(&(len as u32).to_be_bytes());
+    buf.extend_from_slice(HEAD);
+    buf.extend_from_slice(id.as_bytes());
+    buf.extend_from_slice(b"\",\"method\":");
+    buf.extend_from_slice(method_json);
+    buf.extend_from_slice(b",\"params\":");
+    buf.extend_from_slice(params_json);
+    buf.push(b'}');
+    debug_assert_eq!(buf.len(), 4 + len);
+    Ok(buf)
+}
+
+/// Encode a callback reply. A reply that does not fit in one frame becomes a
+/// small internal error, so core always receives a bounded answer.
+fn encode_reply(id: &str, reply: Value) -> Vec<u8> {
+    match encode_value(&reply) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let len = match err {
+                Error::FrameTooLarge { len, .. } => len,
+                _ => 0,
+            };
+            let fallback = JsonRpcMessage::response_err_value(
+                id,
+                &RpcError::with_data(
+                    INTERNAL_ERROR_CODE,
+                    "callback response exceeds the control frame limit",
+                    json!({"kind": "too_large", "bytes": len}),
+                ),
+            );
+            encode_value(&fallback).expect("fallback reply fits in one frame")
+        }
+    }
 }
 
 enum PendingEntry {
@@ -151,14 +231,40 @@ enum PendingEntry {
 }
 
 struct SharedState {
+    hello: HelloResult,
+    role: Role,
     last_id: Mutex<u64>,
     pending: Mutex<HashMap<String, PendingEntry>>,
     max_pending_requests: usize,
+    request_timeout: Duration,
     terminal_error: Mutex<Option<Error>>,
     writer_tx: mpsc::Sender<OutboundFrame>,
+    notifications_interrupted: AtomicBool,
+    notifications_dropped: AtomicU64,
 }
 
 impl SharedState {
+    fn check_granted(&self, operation: &str) -> Result<(), Error> {
+        if self.hello.operations.contains(operation) {
+            Ok(())
+        } else {
+            Err(Error::Denied {
+                operation: operation.to_owned(),
+            })
+        }
+    }
+
+    /// Queue a frame from the reader without waiting. A full queue means the
+    /// peer is not draining replies, so the caller must close the connection.
+    fn try_queue(&self, bytes: Vec<u8>) -> Result<(), Error> {
+        self.writer_tx
+            .try_send(OutboundFrame { bytes })
+            .map_err(|err| match err {
+                TrySendError::Full(_) => Error::Capacity,
+                TrySendError::Closed(_) => self.terminal_or_closed(),
+            })
+    }
+
     fn terminal_or_closed(&self) -> Error {
         self.terminal_error
             .lock()
@@ -206,7 +312,8 @@ pub struct Client {
 }
 
 impl Client {
-    /// Current number of in-flight outbound requests awaiting responses.
+    /// Current number of outbound request IDs awaiting responses, including
+    /// timed-out or abandoned requests whose late replies have not arrived.
     pub fn pending_count(&self) -> usize {
         self.state
             .pending
@@ -215,14 +322,66 @@ impl Client {
             .len()
     }
 
-    /// Issue a generic JSON-RPC 2.0 request and await its `result`.
+    /// The negotiated `hello` result.
+    pub fn hello(&self) -> &HelloResult {
+        &self.state.hello
+    }
+
+    /// Operations granted to this peer in `hello`.
+    pub fn granted_operations(&self) -> &BTreeSet<String> {
+        &self.state.hello.operations
+    }
+
+    /// True if `hello` granted `operation`.
+    pub fn is_granted(&self, operation: &str) -> bool {
+        self.state.hello.operations.contains(operation)
+    }
+
+    /// True after the SDK stopped delivering notifications because the
+    /// optional receiver fell behind. RPC traffic is unaffected.
+    pub fn notifications_interrupted(&self) -> bool {
+        self.state.notifications_interrupted.load(Ordering::Acquire)
+    }
+
+    /// Number of notifications dropped because the receiver fell behind.
+    pub fn notifications_dropped(&self) -> u64 {
+        self.state.notifications_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Issue a generic JSON-RPC 2.0 request and await its `result` within the
+    /// configured `request_timeout`.
+    ///
+    /// `method` must be a granted operation. Use the typed transfer API for
+    /// `transfer.open`, because its reply carries a descriptor.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.enqueue(method, params, PendingEntry::Rpc(tx)).await?;
-        match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(self.state.terminal_or_closed()),
+        self.call_with_timeout(method, params, self.state.request_timeout)
+            .await
+    }
+
+    /// Like [`Client::call`] with an explicit enqueue-and-reply deadline.
+    ///
+    /// On timeout the request ID stays reserved and counts toward
+    /// `max_pending_requests` until its late reply arrives or the connection
+    /// closes. The reader drains and discards that late reply.
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
+        if method == "transfer.open" {
+            // A generic reply cannot own the descriptor. Its arrival would
+            // invalidate the connection.
+            return Err(Error::Usage("use start_transfer_open for transfer.open"));
         }
+        self.state.check_granted(method)?;
+        let (tx, rx) = oneshot::channel();
+        tokio::time::timeout(timeout, async {
+            self.enqueue(method, &params, PendingEntry::Rpc(tx)).await?;
+            rx.await.map_err(|_| self.state.terminal_or_closed())?
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     /// Issue `status.get {}` and return the broker's status object.
@@ -231,43 +390,68 @@ impl Client {
     }
 
     /// Send a JSON-RPC 2.0 notification (no response expected).
+    ///
+    /// An oversized notification fails locally with `Error::FrameTooLarge`
+    /// and nothing is written.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
-        let frame = OutboundFrame {
-            value: JsonRpcMessage::notification_value(method, params),
-            fd: None,
-        };
-        self.state
-            .writer_tx
-            .send(frame)
-            .await
-            .map_err(|_| self.state.terminal_or_closed())
+        let bytes = encode_value(&JsonRpcMessage::notification_value(method, params))?;
+        let permit =
+            tokio::time::timeout(self.state.request_timeout, self.state.writer_tx.reserve())
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(|_| self.state.terminal_or_closed())?;
+        let terminal = self
+            .state
+            .terminal_error
+            .lock()
+            .expect("terminal_error mutex poisoned");
+        if let Some(err) = terminal.as_ref() {
+            return Err(err.clone());
+        }
+        permit.send(OutboundFrame { bytes });
+        Ok(())
     }
 
     /// Enqueue a `transfer.open` request in strict wire order and return a future
     /// that resolves when the broker replies (allowing concurrent/reverse-order opens).
+    ///
+    /// The request deadline covers enqueue and the open reply. A timeout does
+    /// not cancel an admitted transfer. The reader drains any late descriptor.
     pub async fn start_transfer_open(
         &self,
         params: TransferOpenParams,
     ) -> Result<PendingTransferOpen, Error> {
+        self.state.check_granted(params.operation())?;
         let expected_direction = params.expected_direction();
         let json_params = params.to_json_params();
 
         let (tx, rx) = oneshot::channel();
-        let id = self
-            .enqueue(
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.state.request_timeout)
+            .ok_or(Error::Usage("request timeout is too large"))?;
+        let id = tokio::time::timeout_at(
+            deadline,
+            self.enqueue(
                 "transfer.open",
-                json_params,
+                &json_params,
                 PendingEntry::TransferOpen {
                     expected_direction,
                     tx,
                 },
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
 
+        let state = Arc::clone(&self.state);
         Ok(PendingTransferOpen {
             id,
-            rx,
-            state: Arc::clone(&self.state),
+            response: Box::pin(async move {
+                tokio::time::timeout_at(deadline, rx)
+                    .await
+                    .map_err(|_| Error::Timeout)?
+                    .map_err(|_| state.terminal_or_closed())?
+            }),
         })
     }
 
@@ -279,9 +463,17 @@ impl Client {
     async fn enqueue(
         &self,
         method: &str,
-        params: Value,
+        params: &Value,
         entry: PendingEntry,
     ) -> Result<String, Error> {
+        // Serialize outside the locks. Reject a frame that cannot fit even with
+        // the shortest ID before waiting for queue capacity.
+        let method_json = serde_json::to_vec(method)
+            .map_err(|e| Error::Wire(WireError::InvalidJson(e.to_string())))?;
+        let params_json = serde_json::to_vec(params)
+            .map_err(|e| Error::Wire(WireError::InvalidJson(e.to_string())))?;
+        encode_request("p1", &method_json, &params_json).map(drop)?;
+
         // Wait for capacity before creating a pending ID. From insertion through
         // enqueue there is no await at which caller cancellation can split them.
         let permit = self
@@ -304,13 +496,13 @@ impl Client {
             return Err(Error::Capacity);
         }
         let mut last_id = self.state.last_id.lock().expect("last_id mutex poisoned");
-        *last_id = last_id.checked_add(1).ok_or(Error::Capacity)?;
-        let id = format_peer_id(*last_id);
+        let next = last_id.checked_add(1).ok_or(Error::Capacity)?;
+        let id = format_peer_id(next);
+        // The exact size check consumes no ID on failure.
+        let bytes = encode_request(&id, &method_json, &params_json)?;
+        *last_id = next;
         pending.insert(id.clone(), entry);
-        permit.send(OutboundFrame {
-            value: JsonRpcMessage::request_value(&id, method, params),
-            fd: None,
-        });
+        permit.send(OutboundFrame { bytes });
         Ok(id)
     }
 }
@@ -322,7 +514,6 @@ impl Client {
 /// descriptors to close.
 pub struct Connection {
     client: Client,
-    hello: HelloResult,
     sock: Option<Arc<AsyncFd<UnixStream>>>,
     shutdown_tx: watch::Sender<bool>,
     reader_handle: Option<JoinHandle<()>>,
@@ -356,6 +547,7 @@ impl Connection {
         provider: Option<Arc<dyn Provider>>,
         config: ClientConfig,
     ) -> Result<Self, Error> {
+        validate_config(role, provider.is_some(), &config)?;
         let stream = tokio::time::timeout(
             config.write_timeout,
             tokio::net::UnixStream::connect(socket_path),
@@ -375,14 +567,9 @@ impl Connection {
         provider: Option<Arc<dyn Provider>>,
         config: ClientConfig,
     ) -> Result<Self, Error> {
+        validate_config(role, provider.is_some(), &config)?;
         stream.set_nonblocking(true).map_err(WireError::from)?;
         let sock = Arc::new(AsyncFd::new(stream).map_err(WireError::from)?);
-        if config.write_queue_capacity == 0
-            || config.max_pending_requests == 0
-            || config.max_concurrent_callbacks == 0
-        {
-            return Err(Error::Capacity);
-        }
         let (writer_tx, writer_rx) = mpsc::channel::<OutboundFrame>(config.write_queue_capacity);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -411,16 +598,21 @@ impl Connection {
                 return Err(WireError::MalformedJsonRpc("expected hello response p1".into()).into())
             }
         };
-        if hello.role.is_some_and(|granted| granted != role) {
+        if hello.role != Some(role) {
             return Err(WireError::MalformedJsonRpc("unexpected hello role".into()).into());
         }
 
         let state = Arc::new(SharedState {
+            hello,
+            role,
             last_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),
             max_pending_requests: config.max_pending_requests,
+            request_timeout: config.request_timeout,
             terminal_error: Mutex::new(None),
             writer_tx,
+            notifications_interrupted: AtomicBool::new(false),
+            notifications_dropped: AtomicU64::new(0),
         });
         let client = Client {
             state: Arc::clone(&state),
@@ -441,12 +633,11 @@ impl Connection {
             config.notification_tx,
             config.max_concurrent_callbacks,
             config.partial_frame_timeout,
-            shutdown_rx,
+            shutdown_tx.clone(),
         ));
 
         Ok(Self {
             client,
-            hello,
             sock: Some(sock),
             shutdown_tx,
             reader_handle: Some(reader_handle),
@@ -461,7 +652,7 @@ impl Connection {
 
     /// Return the negotiated `hello` result.
     pub fn hello_result(&self) -> &HelloResult {
-        &self.hello
+        &self.client.state.hello
     }
 
     /// Wait for the connection to terminate and ensure all background tasks and
@@ -528,6 +719,23 @@ impl Drop for Connection {
     }
 }
 
+fn validate_config(role: Role, has_provider: bool, config: &ClientConfig) -> Result<(), Error> {
+    if config.write_queue_capacity == 0
+        || config.max_pending_requests == 0
+        || config.max_concurrent_callbacks == 0
+    {
+        return Err(Error::Capacity);
+    }
+    if config.request_timeout.is_zero() {
+        return Err(Error::Usage("request_timeout must be positive"));
+    }
+    // Provider without a handler stays valid: it answers callbacks with -32601.
+    if role == Role::Client && has_provider {
+        return Err(Error::Usage("client role cannot serve provider callbacks"));
+    }
+    Ok(())
+}
+
 async fn run_writer(
     sock: Arc<AsyncFd<UnixStream>>,
     state: Arc<SharedState>,
@@ -549,9 +757,13 @@ async fn run_writer(
         let Some(frame) = next else {
             break;
         };
-        if let Err(wire_err) =
-            wire::send_frame(&sock, &frame.value, frame.fd, Some(write_timeout)).await
-        {
+        let sent = tokio::time::timeout(
+            write_timeout,
+            wire::send_raw_frame(&sock, &frame.bytes, None),
+        )
+        .await
+        .unwrap_or(Err(WireError::WriteTimeout));
+        if let Err(wire_err) = sent {
             if !*shutdown_rx.borrow() {
                 let err = state.record_error(Error::Wire(wire_err));
                 let _ = sock.get_ref().shutdown(Shutdown::Both);
@@ -560,7 +772,7 @@ async fn run_writer(
             break;
         }
     }
-    // Drain any queued frames so any held FDs are closed promptly.
+    // Release queued frames and wake blocked senders.
     writer_rx.close();
     while let Some(_frame) = writer_rx.recv().await {}
 }
@@ -571,15 +783,16 @@ async fn run_reader(
     state: Arc<SharedState>,
     client: Client,
     provider: Option<Arc<dyn Provider>>,
-    notification_tx: Option<mpsc::Sender<Notification>>,
+    mut notification_tx: Option<mpsc::Sender<Notification>>,
     max_concurrent_callbacks: usize,
     partial_frame_timeout: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
 ) {
+    let mut shutdown_rx = shutdown_tx.subscribe();
     let mut last_core_id: u64 = 0;
     let mut handlers: JoinSet<()> = JoinSet::new();
 
-    loop {
+    while !*shutdown_rx.borrow_and_update() {
         // Reap any completed handler tasks to prevent unbounded JoinSet growth.
         while handlers.try_join_next().is_some() {}
 
@@ -614,7 +827,7 @@ async fn run_reader(
                     &state,
                     &client,
                     &provider,
-                    &notification_tx,
+                    &mut notification_tx,
                     max_concurrent_callbacks,
                     &mut last_core_id,
                     &mut handlers,
@@ -629,6 +842,8 @@ async fn run_reader(
     }
 
     let err = state.record_error(Error::ConnectionClosed);
+    let _ = sock.get_ref().shutdown(Shutdown::Both);
+    let _ = shutdown_tx.send(true);
     state.fail_all_pending(&err);
     // Abort and reap any in-flight provider handlers so cleanup is complete before exit.
     handlers.abort_all();
@@ -641,7 +856,7 @@ fn dispatch_incoming(
     state: &Arc<SharedState>,
     client: &Client,
     provider: &Option<Arc<dyn Provider>>,
-    notification_tx: &Option<mpsc::Sender<Notification>>,
+    notification_tx: &mut Option<mpsc::Sender<Notification>>,
     max_concurrent_callbacks: usize,
     last_core_id: &mut u64,
     handlers: &mut JoinSet<()>,
@@ -656,9 +871,36 @@ fn dispatch_incoming(
                 drop(fd);
                 return Err(Error::Wire(WireError::UnexpectedFd));
             }
-            if let Some(tx) = notification_tx {
-                tx.try_send(Notification { method, params })
-                    .map_err(|_| Error::Capacity)?;
+            if method == "transfer.ended" {
+                if let Some(id) = params.get("transfer").and_then(Value::as_str) {
+                    let pending = state.pending.lock().expect("pending mutex poisoned");
+                    if matches!(pending.get(id), Some(PendingEntry::TransferOpen { .. })) {
+                        return Err(WireError::TransferMetadataMismatch(format!(
+                            "terminal event before open reply for {id}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+            if let Some(tx) = notification_tx.as_ref() {
+                match tx.try_send(Notification { method, params }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        // Never stall the reader. Ending the stream is the
+                        // explicit interruption; the consumer decides recovery.
+                        *notification_tx = None;
+                        state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
+                        state
+                            .notifications_interrupted
+                            .store(true, Ordering::Release);
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        // The application stopped listening.
+                        *notification_tx = None;
+                    }
+                }
+            } else if state.notifications_interrupted.load(Ordering::Acquire) {
+                state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         }
@@ -675,22 +917,41 @@ fn dispatch_incoming(
             }
             *last_core_id = seq;
 
+            if state.role == Role::Client {
+                return state.try_queue(encode_reply(
+                    &id,
+                    JsonRpcMessage::response_err_value(
+                        &id,
+                        &RpcError::new(-32601, "client role does not accept callbacks"),
+                    ),
+                ));
+            }
             while handlers.try_join_next().is_some() {}
             if handlers.len() >= max_concurrent_callbacks {
-                return Err(Error::Capacity);
+                // A full writer queue makes even this bounded reply impossible;
+                // try_queue then reports Capacity and the connection closes.
+                return state.try_queue(encode_reply(
+                    &id,
+                    JsonRpcMessage::response_err_value(
+                        &id,
+                        &RpcError::with_data(
+                            BUSY_ERROR_CODE,
+                            "provider callback slots are busy",
+                            json!({"kind": "busy"}),
+                        ),
+                    ),
+                ));
             }
             let writer_tx = state.writer_tx.clone();
             let provider = provider.clone();
             let client = client.clone();
             handlers.spawn(async move {
-                let reply_value =
-                    handle_incoming_request(&id, &method, params, provider, client).await;
-                let _ = writer_tx
-                    .send(OutboundFrame {
-                        value: reply_value,
-                        fd: None,
-                    })
-                    .await;
+                let callback = handle_incoming_request(&id, &method, params, provider, client);
+                let reply_value = CatchUnwind(Box::pin(callback))
+                    .await
+                    .unwrap_or_else(|Panicked| panicked_reply(&id));
+                let bytes = encode_reply(&id, reply_value);
+                let _ = writer_tx.send(OutboundFrame { bytes }).await;
             });
             Ok(())
         }
@@ -854,4 +1115,34 @@ async fn handle_incoming_request(
             &RpcError::new(-32601, format!("method not found: {method}")),
         ),
     }
+}
+
+struct Panicked;
+
+/// Polls a handler future and converts a panic into `Err(Panicked)`, so core
+/// receives an error reply instead of waiting for its deadline. Aborting the
+/// enclosing task still drops the inner future, which preserves cancellation.
+struct CatchUnwind<'a, T>(BoxFuture<'a, T>);
+
+impl<T> Future for CatchUnwind<'_, T> {
+    type Output = Result<T, Panicked>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(_) => Poll::Ready(Err(Panicked)),
+        }
+    }
+}
+
+fn panicked_reply(id: &str) -> Value {
+    JsonRpcMessage::response_err_value(
+        id,
+        &RpcError::with_data(
+            INTERNAL_ERROR_CODE,
+            "provider callback failed",
+            json!({"kind": "panic"}),
+        ),
+    )
 }

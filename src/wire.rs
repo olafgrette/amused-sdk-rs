@@ -437,6 +437,9 @@ pub fn validate_pipe_fd(fd: BorrowedFd<'_>, expected: PipeDirection) -> Result<(
         return Err(WireError::from(io::Error::last_os_error()));
     }
     let accmode = flags & libc::O_ACCMODE;
+    if flags & libc::O_PATH != 0 {
+        return Err(WireError::InvalidFdType);
+    }
     let expected_mode = match expected {
         PipeDirection::Read => libc::O_RDONLY,
         PipeDirection::Write => libc::O_WRONLY,

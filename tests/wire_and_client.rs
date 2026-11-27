@@ -11,8 +11,8 @@ use amused_sdk::wire::{
     self, encode_frame, is_cloexec, make_pipe, recv_frame, send_frame, PipeDirection,
 };
 use amused_sdk::{
-    BoxFuture, Client, ClientConfig, CommandSpec, Connection, Error, InvokeRequest, Provider,
-    ProviderDescription, Role, RpcError, TransferOpenParams, WireError,
+    BoxFuture, Client, ClientConfig, CommandSpec, Connection, Error, InvokeRequest, ParamSpec,
+    Provider, ProviderDescription, Role, RpcError, TransferOpenParams, WireError,
 };
 use serde_json::{json, Value};
 use std::sync::RwLock as StdRwLock;
@@ -141,13 +141,44 @@ async fn send_fragmented(
     }
 }
 
+fn hello_reply(role: Role) -> Value {
+    json!({"jsonrpc": "2.0", "id": "p1", "result": {"version": 1, "role": role,
+        "grants": {"operations": ["status.get", "vm.download"]}}})
+}
+
+#[test]
+fn test_grants_require_an_explicit_list_of_operation_names() {
+    use amused_sdk::HelloResult;
+
+    for grants in [
+        json!({}),
+        json!(null),
+        json!({"operations": "status.get"}),
+        json!({"operations": [true]}),
+        json!({"operations": [""]}),
+    ] {
+        let result = json!({"version": 1, "role": "client", "grants": grants});
+        assert!(HelloResult::from_value(result).is_err());
+    }
+    let result = json!({"version": 1, "role": "client", "grants": {"operations": []}});
+    assert!(HelloResult::from_value(result)
+        .unwrap()
+        .operations
+        .is_empty());
+}
+
 struct TestEchoProvider;
 
 impl Provider for TestEchoProvider {
     fn describe(&self, _client: Client) -> BoxFuture<'_, Result<ProviderDescription, RpcError>> {
         Box::pin(async move {
             let mut commands = BTreeMap::new();
-            commands.insert("test.echo".to_owned(), CommandSpec::new("Echo test"));
+            let mut spec = CommandSpec::new("Echo test");
+            spec.required.insert(
+                "marker".to_owned(),
+                ParamSpec::new("string", "Nonempty marker echoed by test.echo"),
+            );
+            commands.insert("test.echo".to_owned(), spec);
             Ok(ProviderDescription { commands })
         })
     }
@@ -155,11 +186,23 @@ impl Provider for TestEchoProvider {
     fn invoke(&self, req: InvokeRequest, client: Client) -> BoxFuture<'_, Result<Value, RpcError>> {
         Box::pin(async move {
             assert_eq!(req.command, "test.echo");
+            let marker = req
+                .args
+                .get("marker")
+                .and_then(Value::as_str)
+                .filter(|marker| !marker.is_empty())
+                .expect("test.echo requires nonempty marker");
+            assert_eq!(req.timeout_ms, Some(5000));
             let status = client
                 .status_get()
                 .await
                 .map_err(|e| RpcError::new(-32000, e.to_string()))?;
-            Ok(json!({ "status": status }))
+            Ok(json!({
+                "status": status,
+                "args": req.args,
+                "marker": marker,
+                "timeout_ms": req.timeout_ms,
+            }))
         })
     }
 }
@@ -250,7 +293,14 @@ fn test_rpc_describe_and_nested_status_get_over_unix_socket() {
 
             let desc = recv_frame(&sock).await.unwrap().unwrap();
             assert_eq!(desc.value["id"], "c1");
-            assert!(desc.value["result"]["commands"]["test.echo"].is_object());
+            assert_eq!(
+                desc.value["result"],
+                json!({"commands": {"test.echo": {
+                    "description": "Echo test",
+                    "required": {"marker": {"type": "string", "description": "Nonempty marker echoed by test.echo"}},
+                    "optional": {}
+                }}})
+            );
 
             // 3. Call provider.invoke c2; provider must issue nested status.get p2 before answering c2.
             send_frame(
@@ -259,7 +309,11 @@ fn test_rpc_describe_and_nested_status_get_over_unix_socket() {
                     "jsonrpc": "2.0",
                     "id": "c2",
                     "method": "provider.invoke",
-                    "params": { "command": "test.echo", "args": {} }
+                    "params": {
+                        "command": "test.echo",
+                        "args": {"marker": "rust-marker"},
+                        "timeout_ms": 5000
+                    }
                 }),
                 None,
                 Some(Duration::from_secs(5)),
@@ -290,7 +344,34 @@ fn test_rpc_describe_and_nested_status_get_over_unix_socket() {
             assert_eq!(invoke_reply.value["id"], "c2");
             assert_eq!(
                 invoke_reply.value["result"],
-                json!({ "status": { "paired": false, "state": "unpaired" } })
+                json!({
+                    "status": { "paired": false, "state": "unpaired" },
+                    "args": {"marker": "rust-marker"},
+                    "marker": "rust-marker",
+                    "timeout_ms": 5000
+                })
+            );
+
+            // Legacy invoke shape is rejected without closing the connection.
+            send_frame(
+                &sock,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "c3",
+                    "method": "provider.invoke",
+                    "params": {"command": "test.echo", "params": {}, "remaining_ms": 5000}
+                }),
+                None,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+            let legacy_reply = recv_frame(&sock).await.unwrap().unwrap();
+            assert_eq!(legacy_reply.value["id"], "c3");
+            assert_eq!(legacy_reply.value["error"]["code"], -32602);
+            assert_eq!(
+                legacy_reply.value["error"]["message"],
+                "provider.invoke requires object 'args'"
             );
 
             // Clean close.
@@ -323,7 +404,7 @@ fn test_reverse_order_fds_notifications_fragmented_large_and_empty() {
             assert_eq!(hello.value["id"], "p1");
             send_frame(
                 &server_sock,
-                &json!({"jsonrpc": "2.0", "id": "p1", "result": {"version": 1, "role": "provider"}}),
+                &hello_reply(Role::Provider),
                 None,
                 Some(Duration::from_secs(5)),
             )
@@ -616,14 +697,9 @@ fn test_malformed_fd_cases_reject_and_release_all_fds() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
                 // Send success response with NO FD!
                 send_frame(
@@ -658,22 +734,24 @@ fn test_malformed_fd_cases_reject_and_release_all_fds() {
         }
         assert_eq!(count_open_fds(), start_fds);
 
-        // 7. Wrong pipe access mode (write end sent for vm.download read) & non-pipe FD & FD on error response
-        for case in ["wrong_dir", "non_pipe", "fd_on_error", "fd_on_notification"] {
+        // 7. Wrong pipe access mode (write end sent for vm.download read), non-pipe FD,
+        //    O_PATH FIFO FD, and FD on error/notification responses
+        for case in [
+            "wrong_dir",
+            "non_pipe",
+            "opath_fifo",
+            "fd_on_error",
+            "fd_on_notification",
+        ] {
             let (server_sock, client_stream) = UnixStream::pair().unwrap();
             server_sock.set_nonblocking(true).unwrap();
             let server_sock = AsyncFd::new(server_sock).unwrap();
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
                 match case {
                     "wrong_dir" => {
@@ -693,6 +771,17 @@ fn test_malformed_fd_cases_reject_and_release_all_fds() {
                         &server_sock,
                         &json!({"jsonrpc":"2.0","id":"p2","result":{"transfer":"p2","fd":"read"}}),
                         Some(u1.into()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    }
+                    "opath_fifo" => {
+                        let (_dir, opath_fd) = make_opath_fifo();
+                        send_frame(
+                        &server_sock,
+                        &json!({"jsonrpc":"2.0","id":"p2","result":{"transfer":"p2","fd":"read"}}),
+                        Some(opath_fd),
                         None,
                     )
                     .await
@@ -748,7 +837,7 @@ fn test_malformed_fd_cases_reject_and_release_all_fds() {
                     ),
                     "case {case}: got {err:?}"
                 ),
-                "non_pipe" => assert!(
+                "non_pipe" | "opath_fifo" => assert!(
                     matches!(err, Error::Wire(WireError::InvalidFdType)),
                     "case {case}: got {err:?}"
                 ),
@@ -810,14 +899,9 @@ fn test_hello_version_rejection_and_abandoned_transfer_cleanup() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Client), None, None)
+                    .await
+                    .unwrap();
 
                 let open_req = recv_frame(&server_sock).await.unwrap().unwrap();
                 assert_eq!(open_req.value["id"], "p2");
@@ -880,14 +964,9 @@ fn test_repeated_exchanges_preserve_fd_count() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
 
                 let req2 = recv_frame(&server_sock).await.unwrap().unwrap();
                 let req3 = recv_frame(&server_sock).await.unwrap().unwrap();
@@ -946,6 +1025,24 @@ fn test_repeated_exchanges_preserve_fd_count() {
     });
 }
 
+fn make_opath_fifo() -> (tempfile::TempDir, OwnedFd) {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("opath.fifo");
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    assert!(
+        raw >= 0,
+        "open O_PATH fifo failed: {}",
+        io::Error::last_os_error()
+    );
+    (dir, unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 #[test]
 fn test_validate_pipe_fd_helpers() {
     run_shared(async {
@@ -961,6 +1058,15 @@ fn test_validate_pipe_fd_helpers() {
         assert!(matches!(
             wire::validate_pipe_fd(w.as_fd(), PipeDirection::Read),
             Err(WireError::InvalidFdDirection { .. })
+        ));
+        let (_dir, opath) = make_opath_fifo();
+        assert!(matches!(
+            wire::validate_pipe_fd(opath.as_fd(), PipeDirection::Read),
+            Err(WireError::InvalidFdType)
+        ));
+        assert!(matches!(
+            wire::validate_pipe_fd(opath.as_fd(), PipeDirection::Write),
+            Err(WireError::InvalidFdType)
         ));
     });
 }
@@ -1042,14 +1148,9 @@ fn test_frame_bounds_malformed_json_and_id_rules() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Client), None, None)
+                    .await
+                    .unwrap();
                 let (r, _w) = make_pipe().unwrap();
                 send_frame(
                     &server_sock,
@@ -1089,14 +1190,9 @@ fn test_frame_bounds_malformed_json_and_id_rules() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 send_frame(
                     &server_sock,
                     &json!({"jsonrpc":"2.0","id":"c01","method":"provider.describe","params":{}}),
@@ -1187,14 +1283,9 @@ fn test_interop_provider_example_all_modes() {
                 let h = recv_frame(&sock).await.unwrap().unwrap();
                 assert_eq!(h.value["id"], "p1");
                 assert_eq!(h.value["params"], json!({"version": 1, "role": "provider"}));
-                send_frame(
-                    &sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"provider"}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
 
                 send_frame(
                     &sock,
@@ -1206,11 +1297,18 @@ fn test_interop_provider_example_all_modes() {
                 .unwrap();
                 let desc = recv_frame(&sock).await.unwrap().unwrap();
                 assert_eq!(desc.value["id"], "c1");
-                assert!(desc.value["result"]["commands"]["test.echo"].is_object());
+                assert_eq!(
+                    desc.value["result"],
+                    json!({"commands": {"test.echo": {
+                        "description": "Phase 2 interop echo command",
+                        "required": {"marker": {"type": "string", "description": "Nonempty marker echoed by test.echo"}},
+                        "optional": {}
+                    }}})
+                );
 
                 send_frame(
                     &sock,
-                    &json!({"jsonrpc":"2.0","id":"c2","method":"provider.invoke","params":{"command":"test.echo","args":{}}}),
+                    &json!({"jsonrpc":"2.0","id":"c2","method":"provider.invoke","params":{"command":"test.echo","args":{"marker":"example-marker"},"timeout_ms":5000}}),
                     None,
                     None,
                 )
@@ -1229,7 +1327,15 @@ fn test_interop_provider_example_all_modes() {
                 .unwrap();
                 let inv = recv_frame(&sock).await.unwrap().unwrap();
                 assert_eq!(inv.value["id"], "c2");
-                assert_eq!(inv.value["result"], json!({"status": {"ok": true}}));
+                assert_eq!(
+                    inv.value["result"],
+                    json!({
+                        "status": {"ok": true},
+                        "args": {"marker": "example-marker"},
+                        "marker": "example-marker",
+                        "timeout_ms": 5000
+                    })
+                );
                 let _ = sock.get_ref().shutdown(Shutdown::Both);
             });
 
@@ -1252,14 +1358,9 @@ fn test_interop_provider_example_all_modes() {
             let broker = tokio::spawn(async move {
                 let sock = accept_one(async_listener).await;
                 let _ = recv_frame(&sock).await.unwrap().unwrap();
-                send_frame(
-                    &sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"provider"}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 let r2 = recv_frame(&sock).await.unwrap().unwrap();
                 let r3 = recv_frame(&sock).await.unwrap().unwrap();
                 assert_eq!(r2.value["id"], "p2");
@@ -1293,6 +1394,14 @@ fn test_interop_provider_example_all_modes() {
                 .await
                 .unwrap();
                 std::fs::File::from(wr2).write_all(b"two").unwrap();
+                send_frame(
+                    &sock,
+                    &json!({"jsonrpc":"2.0","method":"transfer.ended","params":{"transfer":"p2","status":"completed","bytes":3,"result":{}}}),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
             });
 
             let status = run_example(
@@ -1314,14 +1423,9 @@ fn test_interop_provider_example_all_modes() {
             let broker = tokio::spawn(async move {
                 let sock = accept_one(async_listener).await;
                 let _ = recv_frame(&sock).await.unwrap().unwrap();
-                send_frame(
-                    &sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"provider"}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 let _ = recv_frame(&sock).await.unwrap().unwrap();
                 let _ = recv_frame(&sock).await.unwrap().unwrap();
 
@@ -1392,14 +1496,9 @@ fn test_cancel_during_enqueue_backpressure_does_not_leak_pending() {
         let broker = tokio::spawn(async move {
             let hello = recv_frame(&server_sock).await.unwrap().unwrap();
             assert_eq!(hello.value["id"], "p1");
-            send_frame(
-                &server_sock,
-                &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"client"}}),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            send_frame(&server_sock, &hello_reply(Role::Client), None, None)
+                .await
+                .unwrap();
 
             // Pause reading until the client has saturated the write queue and cancelled a call.
             resume_rx.await.unwrap();
@@ -1469,6 +1568,14 @@ fn test_cancel_during_enqueue_backpressure_does_not_leak_pending() {
             0,
             "cancelled enqueue must not leak a pending entry"
         );
+        let expired = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.call_with_timeout("status.get", json!({}), Duration::from_millis(30)),
+        )
+        .await
+        .expect("call deadline must include writer queue admission");
+        assert!(matches!(expired, Err(Error::Timeout)));
+        assert_eq!(client.pending_count(), 0);
 
         // Resume server draining and confirm next request succeeds cleanly as p2.
         let _ = resume_tx.send(());
@@ -1494,14 +1601,9 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"client"}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Client), None, None)
+                    .await
+                    .unwrap();
                 let r2 = recv_frame(&server_sock).await.unwrap().unwrap();
                 let r3 = recv_frame(&server_sock).await.unwrap().unwrap();
                 assert_eq!(r2.value["id"], "p2");
@@ -1594,14 +1696,9 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
 
             let broker = tokio::spawn(async move {
                 let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-                send_frame(
-                    &server_sock,
-                    &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"provider"}}),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
+                send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                    .await
+                    .unwrap();
                 // Send 3 concurrent invokes when max_concurrent_callbacks == 2.
                 for id in ["c1", "c2", "c3"] {
                     send_frame(
@@ -1610,7 +1707,11 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
                             "jsonrpc": "2.0",
                             "id": id,
                             "method": "provider.invoke",
-                            "params": { "command": "test.echo", "args": {} }
+                            "params": {
+                                "command": "test.echo",
+                                "args": {"marker": "blocking-marker"},
+                                "timeout_ms": 5000
+                            }
                         }),
                         None,
                         None,
@@ -1618,6 +1719,15 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
                     .await
                     .unwrap();
                 }
+                // The third invoke gets a bounded busy reply; the first two stay running.
+                let busy = recv_frame(&server_sock).await.unwrap().unwrap();
+                assert_eq!(busy.value["id"], "c3");
+                assert_eq!(
+                    busy.value["error"]["code"],
+                    amused_sdk::client::BUSY_ERROR_CODE
+                );
+                assert_eq!(busy.value["error"]["data"]["kind"], "busy");
+                // Closing the broker cancels the two blocked handlers.
             });
 
             let release = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -1635,9 +1745,8 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
             )
             .await
             .unwrap();
-            let err = conn.wait_closed().await.unwrap_err();
-            assert!(matches!(err, Error::Capacity), "got {err:?}");
             broker.await.unwrap();
+            conn.wait_closed().await.unwrap();
         }
         assert_eq!(count_open_fds(), start_fds);
     });
@@ -1652,14 +1761,9 @@ fn test_partial_frame_timeout_without_closing_idle_provider() {
 
         let broker = tokio::spawn(async move {
             let _ = recv_frame(&server_sock).await.unwrap().unwrap();
-            send_frame(
-                &server_sock,
-                &json!({"jsonrpc":"2.0","id":"p1","result":{"version":1,"role":"provider"}}),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            send_frame(&server_sock, &hello_reply(Role::Provider), None, None)
+                .await
+                .unwrap();
 
             // Stay idle for 220ms (> 2x partial_frame_timeout of 80ms); provider must stay open!
             tokio::time::sleep(Duration::from_millis(220)).await;

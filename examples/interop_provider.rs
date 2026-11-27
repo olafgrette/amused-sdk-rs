@@ -22,13 +22,14 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use amused_sdk::{
-    BoxFuture, Client, CommandSpec, Connection, InvokeRequest, Provider, ProviderDescription, Role,
-    RpcError, TransferOpenParams,
+    BoxFuture, Client, ClientConfig, CommandSpec, Connection, InvokeRequest, ParamSpec,
+    PendingTransferOpen, Provider, ProviderDescription, Role, RpcError, TransferOpenParams,
 };
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -41,25 +42,46 @@ impl Provider for InteropProvider {
     fn describe(&self, _client: Client) -> BoxFuture<'_, Result<ProviderDescription, RpcError>> {
         Box::pin(async move {
             let mut commands = BTreeMap::new();
-            commands.insert(
-                "test.echo".to_owned(),
-                CommandSpec::new("Phase 2 interop echo command"),
+            let mut spec = CommandSpec::new("Phase 2 interop echo command");
+            spec.required.insert(
+                "marker".to_owned(),
+                ParamSpec::new("string", "Nonempty marker echoed by test.echo"),
             );
+            commands.insert("test.echo".to_owned(), spec);
             Ok(ProviderDescription { commands })
         })
     }
 
     fn invoke(
         &self,
-        _request: InvokeRequest,
+        request: InvokeRequest,
         client: Client,
     ) -> BoxFuture<'_, Result<Value, RpcError>> {
         Box::pin(async move {
+            if request.command != "test.echo" {
+                return Err(RpcError::new(
+                    -32601,
+                    format!("unknown command: {}", request.command),
+                ));
+            }
+            let marker = request
+                .args
+                .get("marker")
+                .and_then(Value::as_str)
+                .filter(|marker| !marker.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(-32602, "test.echo requires nonempty string 'marker'")
+                })?;
             let status = client
                 .status_get()
                 .await
                 .map_err(|e| RpcError::new(-32000, format!("nested status.get failed: {e}")))?;
-            Ok(json!({ "status": status }))
+            Ok(json!({
+                "status": status,
+                "args": request.args,
+                "marker": marker,
+                "timeout_ms": request.timeout_ms,
+            }))
         })
     }
 }
@@ -110,6 +132,27 @@ fn count_open_fds() -> Result<usize, String> {
         .map_err(|e| format!("failed to read /proc/self/fd: {e}"))
 }
 
+async fn drain_download(label: &str, open: PendingTransferOpen) -> Result<Vec<u8>, String> {
+    let transfer = open
+        .await
+        .map_err(|e| format!("{label} open failed: {e}"))?;
+    if !amused_sdk::wire::is_cloexec(transfer.fd.as_fd())
+        .map_err(|e| format!("{label} cloexec check failed: {e}"))?
+    {
+        return Err(format!("{label} received FD is missing FD_CLOEXEC"));
+    }
+    let reader = transfer
+        .into_pipe_reader()
+        .map_err(|e| format!("{label} pipe setup failed: {e}"))?;
+    let mut bytes = Vec::new();
+    reader
+        .take(6)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("{label} pipe read failed: {e}"))?;
+    Ok(bytes)
+}
+
 async fn run_rpc(socket: PathBuf) -> Result<(), String> {
     let start_fds = count_open_fds()?;
     let conn = match Connection::connect_provider(&socket, InteropProvider).await {
@@ -139,7 +182,12 @@ async fn run_rpc(socket: PathBuf) -> Result<(), String> {
 
 async fn run_transfers(socket: PathBuf) -> Result<(), String> {
     let start_fds = count_open_fds()?;
-    let conn = match Connection::connect(&socket, Role::Provider).await {
+    let (notification_tx, mut notification_rx) = tokio::sync::mpsc::channel(16);
+    let config = ClientConfig {
+        notification_tx: Some(notification_tx),
+        ..ClientConfig::default()
+    };
+    let conn = match Connection::connect_with_config(&socket, Role::Provider, None, config).await {
         Ok(c) => c,
         Err(e) => {
             let end_fds = count_open_fds()?;
@@ -174,34 +222,8 @@ async fn run_transfers(socket: PathBuf) -> Result<(), String> {
 
         // Await both responses and drain each pipe as soon as its open reply arrives,
         // supporting reverse-order replies without stalling full pipes.
-        let (bytes2, bytes3) = tokio::try_join!(
-            async {
-                let transfer = open2.await.map_err(|e| format!("p2 open failed: {e}"))?;
-                let reader = transfer
-                    .into_pipe_reader()
-                    .map_err(|e| format!("p2 pipe setup failed: {e}"))?;
-                let mut bytes = Vec::new();
-                reader
-                    .take(6)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| format!("p2 pipe read failed: {e}"))?;
-                Ok::<_, String>(bytes)
-            },
-            async {
-                let transfer = open3.await.map_err(|e| format!("p3 open failed: {e}"))?;
-                let reader = transfer
-                    .into_pipe_reader()
-                    .map_err(|e| format!("p3 pipe setup failed: {e}"))?;
-                let mut bytes = Vec::new();
-                reader
-                    .take(6)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| format!("p3 pipe read failed: {e}"))?;
-                Ok::<_, String>(bytes)
-            },
-        )?;
+        let (bytes2, bytes3) =
+            tokio::try_join!(drain_download("p2", open2), drain_download("p3", open3),)?;
 
         if bytes2 != b"two" {
             return Err(format!(
@@ -214,6 +236,32 @@ async fn run_transfers(socket: PathBuf) -> Result<(), String> {
                 "p3 payload mismatch: expected b\"three\", got {:?}",
                 String::from_utf8_lossy(&bytes3)
             ));
+        }
+
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            let note = notification_rx
+                .recv()
+                .await
+                .ok_or_else(|| "missing transfer.ended notification".to_owned())?;
+            if note.method != "transfer.ended" {
+                return Err(format!("unexpected notification: {}", note.method));
+            }
+            let transfer = note.params.get("transfer").and_then(Value::as_str);
+            let status = note.params.get("status").and_then(Value::as_str);
+            let bytes = note.params.get("bytes").and_then(Value::as_u64);
+            match (transfer, status, bytes) {
+                (Some(id), Some("completed"), Some(count))
+                    if note.params.get("result").is_some_and(Value::is_object) =>
+                {
+                    ended.push((id.to_owned(), count))
+                }
+                _ => return Err(format!("invalid transfer.ended params: {}", note.params)),
+            }
+        }
+        ended.sort();
+        if ended != vec![("p2".to_owned(), 3), ("p3".to_owned(), 5)] {
+            return Err(format!("transfer.ended mismatch: got {ended:?}"));
         }
         Ok(())
     })

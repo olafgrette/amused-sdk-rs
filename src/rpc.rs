@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0 wire types and AMuseD Phase 2 protocol messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -24,6 +24,8 @@ pub enum Role {
 pub struct HelloResult {
     pub version: u32,
     pub role: Option<Role>,
+    /// Operations explicitly granted to this Unix peer by the broker.
+    pub operations: BTreeSet<String>,
     pub raw: Value,
 }
 
@@ -49,12 +51,32 @@ impl HelloResult {
         };
         let role = obj
             .get("role")
-            .map(|v| serde_json::from_value::<Role>(v.clone()))
-            .transpose()
+            .ok_or_else(|| WireError::MalformedJsonRpc("missing hello role".into()))?;
+        let role = serde_json::from_value::<Role>(role.clone())
             .map_err(|_| WireError::MalformedJsonRpc("invalid hello role".into()))?;
+        let grants = obj
+            .get("grants")
+            .and_then(Value::as_object)
+            .ok_or_else(|| WireError::MalformedJsonRpc("hello grants must be an object".into()))?;
+        let names = grants
+            .get("operations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                WireError::MalformedJsonRpc("hello grants.operations must be an array".into())
+            })?;
+        let operations = names
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| WireError::MalformedJsonRpc("invalid hello operation".into()))
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             version,
-            role,
+            role: Some(role),
+            operations,
             raw: value,
         })
     }
@@ -123,20 +145,28 @@ impl InvokeRequest {
         let command = obj
             .get("command")
             .and_then(Value::as_str)
+            .filter(|command| !command.is_empty())
             .ok_or_else(|| RpcError::new(-32602, "provider.invoke requires string 'command'"))?
             .to_owned();
         let args = obj
             .get("args")
+            .filter(|args| args.is_object())
             .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new()));
+            .ok_or_else(|| RpcError::new(-32602, "provider.invoke requires object 'args'"))?;
         let timeout_ms = obj
             .get("timeout_ms")
-            .or_else(|| obj.get("budget_ms"))
-            .and_then(Value::as_u64);
+            .and_then(Value::as_u64)
+            .filter(|timeout| *timeout > 0)
+            .ok_or_else(|| {
+                RpcError::new(
+                    -32602,
+                    "provider.invoke requires positive integer 'timeout_ms'",
+                )
+            })?;
         Ok(Self {
             command,
             args,
-            timeout_ms,
+            timeout_ms: Some(timeout_ms),
             raw: params,
         })
     }
@@ -169,6 +199,13 @@ pub enum TransferOpenParams {
 }
 
 impl TransferOpenParams {
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::VmDownload { .. } => "vm.download",
+            Self::VmUpload { .. } => "vm.upload",
+            Self::ChatImage { .. } => "chat.image",
+        }
+    }
     pub fn vm_download(vm_path: impl Into<String>, expected_bytes: Option<u64>) -> Self {
         Self::VmDownload {
             vm_path: vm_path.into(),
@@ -206,12 +243,12 @@ impl TransferOpenParams {
 
     pub fn to_json_params(&self) -> Value {
         let mut obj = Map::new();
+        obj.insert("op".into(), Value::from(self.operation()));
         match self {
             Self::VmDownload {
                 vm_path,
                 expected_bytes,
             } => {
-                obj.insert("op".into(), Value::String("vm.download".into()));
                 obj.insert("source".into(), json!({ "vm_path": vm_path }));
                 if let Some(n) = expected_bytes {
                     obj.insert("expected_bytes".into(), Value::from(*n));
@@ -221,7 +258,6 @@ impl TransferOpenParams {
                 vm_path,
                 expected_bytes,
             } => {
-                obj.insert("op".into(), Value::String("vm.upload".into()));
                 obj.insert("vm_path".into(), Value::String(vm_path.clone()));
                 if let Some(n) = expected_bytes {
                     obj.insert("expected_bytes".into(), Value::from(*n));
@@ -233,7 +269,6 @@ impl TransferOpenParams {
                 mime,
                 expected_bytes,
             } => {
-                obj.insert("op".into(), Value::String("chat.image".into()));
                 obj.insert("session_id".into(), Value::String(session_id.clone()));
                 obj.insert("text".into(), Value::String(text.clone()));
                 obj.insert("mime".into(), Value::String(mime.clone()));
@@ -423,5 +458,54 @@ impl JsonRpcMessage {
             "id": id,
             "error": error,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invoke_request_requires_command_args_and_positive_timeout() {
+        let req = InvokeRequest::from_params(json!({
+            "command": "test.echo",
+            "args": {"marker": "m1"},
+            "timeout_ms": 5000
+        }))
+        .unwrap();
+        assert_eq!(req.command, "test.echo");
+        assert_eq!(req.args, json!({"marker": "m1"}));
+        assert_eq!(req.timeout_ms, Some(5000));
+
+        for (params, message) in [
+            (
+                json!({"command": "test.echo", "params": {"marker": "m1"}, "remaining_ms": 5000}),
+                "provider.invoke requires object 'args'",
+            ),
+            (
+                json!({"args": {}, "timeout_ms": 5000}),
+                "provider.invoke requires string 'command'",
+            ),
+            (
+                json!({"command": "test.echo", "args": [], "timeout_ms": 5000}),
+                "provider.invoke requires object 'args'",
+            ),
+            (
+                json!({"command": "test.echo", "args": {}, "timeout_ms": 0}),
+                "provider.invoke requires positive integer 'timeout_ms'",
+            ),
+            (
+                json!({"command": "test.echo", "args": {}, "timeout_ms": 1.5}),
+                "provider.invoke requires positive integer 'timeout_ms'",
+            ),
+            (
+                json!({"command": "test.echo", "args": {}, "budget_ms": 5000}),
+                "provider.invoke requires positive integer 'timeout_ms'",
+            ),
+        ] {
+            let err = InvokeRequest::from_params(params).unwrap_err();
+            assert_eq!(err.code, -32602);
+            assert_eq!(err.message, message);
+        }
     }
 }
