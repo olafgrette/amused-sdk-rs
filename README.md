@@ -1,6 +1,8 @@
 # amused-sdk
 
-Rust client and provider SDK for the AMuseD Linux daemon. Providers describe their commands and handle invocations over the daemon's Unix socket. A handler can call the broker on the same connection during an invocation.
+`amused-sdk` connects your Rust program to Muse through the AMuseD daemon on the same Linux machine. The daemon holds the pairing credentials. Your program connects over a Unix socket and uses the permissions granted to its Linux account. [Set up the AMuseD host](https://github.com/olafgrette/amused#install-on-a-pairing-host).
+
+Use a `Client` with operator access to [send a message and wait for Muse's reply](#side-chats) or [exchange files with the Muse VM](#vm-files-and-chat-media). To let Muse call your code, implement `Provider` and ask the host administrator to grant your account a command namespace. The quickstart below publishes `demo.ping`. When Muse calls it, your program returns `{"pong": true}`.
 
 ## Build a provider
 
