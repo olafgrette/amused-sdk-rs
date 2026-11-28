@@ -1,6 +1,6 @@
 //! Duplex Unix-socket client and provider connection for AMuseD Phase 2.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
@@ -16,9 +16,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
+use crate::chat::{
+    self, ChatAck, ChatError, ChatOpen, ChatRouting, ChatSendError, ChatSubscription, Routes,
+};
 use crate::error::{Error, RpcError, WireError};
 use crate::pipe::{PipeReader, PipeWriter};
 use crate::rpc::{
@@ -63,20 +67,25 @@ pub struct ClientConfig {
     pub partial_frame_timeout: Duration,
     /// Bounded queue capacity for outgoing control frames.
     pub write_queue_capacity: usize,
-    /// Maximum number of in-flight outbound requests tracked on this connection.
+    /// Maximum number of in-flight caller requests. Each typed chat stream
+    /// also reserves one slot for broker cleanup when this limit is reached.
     pub max_pending_requests: usize,
     /// Maximum number of concurrent incoming provider callback tasks (`describe`/`invoke`).
     /// A request beyond this limit gets a `BUSY_ERROR_CODE` reply.
     pub max_concurrent_callbacks: usize,
     /// Time allowed to enqueue and receive a reply for an RPC or transfer open.
     pub request_timeout: Duration,
-    /// Optional channel receiving incoming notifications (non-blocking `try_send`).
+    /// Optional channel receiving incoming raw notifications.
+    /// Notifications for a bound typed chat stream are routed to that stream.
     ///
-    /// The reader never waits for this receiver. If the channel is full, the SDK
-    /// drops its sender, so the receiver sees the end of the stream after the
+    /// For ordinary wire notifications the reader uses `try_send`. If the
+    /// channel is full, it drops its sender. The receiver sees EOF after the
     /// buffered items, and [`Client::notifications_interrupted`] returns true.
-    /// RPC traffic continues. Do not keep other clones of this sender, or the
-    /// receiver cannot observe the interruption.
+    /// A raw chat open can release several pre-reply notices at once. Those
+    /// notices and following traffic use a bounded FIFO while the receiver
+    /// drains the batch. Overflow or a stalled delivery for `request_timeout`
+    /// interrupts the raw stream. RPC traffic continues.
+    /// Other clones of this sender keep the receiver open after interruption.
     pub notification_tx: Option<mpsc::Sender<Notification>>,
 }
 
@@ -158,6 +167,12 @@ struct OutboundFrame {
     bytes: Vec<u8>,
 }
 
+struct ReservedRequest<'a> {
+    method_json: Vec<u8>,
+    params_json: Vec<u8>,
+    permit: mpsc::Permit<'a, OutboundFrame>,
+}
+
 fn frame_too_large(len: usize) -> Error {
     Error::FrameTooLarge {
         len,
@@ -222,12 +237,49 @@ fn encode_reply(id: &str, reply: Value) -> Vec<u8> {
     }
 }
 
+type RpcReply = oneshot::Sender<Result<Value, Error>>;
+
 enum PendingEntry {
-    Rpc(oneshot::Sender<Result<Value, Error>>),
+    Rpc(RpcReply),
+    RawChatOpen {
+        session: String,
+        tx: RpcReply,
+    },
+    RawChatClose {
+        id: String,
+        tx: RpcReply,
+    },
+    ChatSubscribe(ChatOpen),
+    ChatUnsubscribe(oneshot::Sender<Result<Value, Error>>),
     TransferOpen {
         expected_direction: PipeDirection,
         tx: oneshot::Sender<Result<OpenedTransfer, Error>>,
     },
+}
+
+impl PendingEntry {
+    fn open_session(&self) -> Option<&str> {
+        match self {
+            Self::ChatSubscribe(open) => Some(&open.session),
+            Self::RawChatOpen { session, .. } => Some(session),
+            _ => None,
+        }
+    }
+
+    fn fail(self, err: Error) {
+        match self {
+            Self::Rpc(tx)
+            | Self::ChatUnsubscribe(tx)
+            | Self::RawChatOpen { tx, .. }
+            | Self::RawChatClose { tx, .. } => {
+                let _ = tx.send(Err(err));
+            }
+            Self::ChatSubscribe(open) => open.fail(err),
+            Self::TransferOpen { tx, .. } => {
+                let _ = tx.send(Err(err));
+            }
+        }
+    }
 }
 
 struct SharedState {
@@ -235,6 +287,8 @@ struct SharedState {
     role: Role,
     last_id: Mutex<u64>,
     pending: Mutex<HashMap<String, PendingEntry>>,
+    chat_routes: Routes,
+    chat_slots: Arc<Semaphore>,
     max_pending_requests: usize,
     request_timeout: Duration,
     terminal_error: Mutex<Option<Error>>,
@@ -286,20 +340,169 @@ impl SharedState {
         }
     }
 
+    /// Return true if a typed stream owns this notification.
+    fn route_chat(&self, routing: &mut ChatRouting, method: &str, params: &Value) -> bool {
+        if !matches!(method, "chat.ready" | "chat.event" | "chat.terminated") {
+            return false;
+        }
+        let Some(id) = params["subscription_id"].as_str() else {
+            return false;
+        };
+        {
+            let mut routes = self.chat_routes.lock().expect("chat routes mutex poisoned");
+            if let Some(route) = routes.get_mut(id) {
+                if chat::check_destination(params, &route.session).is_ok() {
+                    route.deliver(method, params);
+                }
+                return true;
+            }
+        }
+        if routing.raw_ids.contains(id) {
+            if method == "chat.terminated" {
+                routing.raw_ids.remove(id);
+            }
+            return false;
+        }
+        let Some(session) = params["session_id"]
+            .as_str()
+            .filter(|_| params["main"] == false)
+        else {
+            return false;
+        };
+        let (typed, raw) = self.open_counts(session);
+        routing.stage(method, params, session, id, typed, raw)
+    }
+
+    fn open_counts(&self, session: &str) -> (usize, usize) {
+        let pending = self.pending.lock().expect("pending mutex poisoned");
+        let mut typed = 0;
+        let mut raw = 0;
+        for entry in pending
+            .values()
+            .filter(|e| e.open_session() == Some(session))
+        {
+            if matches!(entry, PendingEntry::ChatSubscribe(_)) {
+                typed += 1
+            } else {
+                raw += 1
+            }
+        }
+        (typed, raw)
+    }
+
     fn fail_all_pending(&self, err: &Error) {
         let drained: Vec<PendingEntry> = {
             let mut map = self.pending.lock().expect("pending mutex poisoned");
             map.drain().map(|(_, v)| v).collect()
         };
         for entry in drained {
-            match entry {
-                PendingEntry::Rpc(tx) => {
-                    let _ = tx.send(Err(err.clone()));
-                }
-                PendingEntry::TransferOpen { tx, .. } => {
-                    let _ = tx.send(Err(err.clone()));
+            entry.fail(err.clone());
+        }
+        for (_, mut route) in self
+            .chat_routes
+            .lock()
+            .expect("chat routes mutex poisoned")
+            .drain()
+        {
+            route.finish(err.clone().into());
+        }
+    }
+}
+
+/// Raw notifications normally go straight to the caller. Only a batch held
+/// for subscription ID resolution needs a FIFO behind the caller's channel.
+struct RawNotifications {
+    sink: Option<mpsc::Sender<Notification>>,
+    pending: VecDeque<(Arc<Notification>, usize)>,
+    bytes: usize,
+    replay_progress: Option<Instant>,
+}
+
+impl RawNotifications {
+    fn new(sink: Option<mpsc::Sender<Notification>>) -> Self {
+        Self {
+            sink,
+            pending: VecDeque::new(),
+            bytes: 0,
+            replay_progress: None,
+        }
+    }
+
+    fn interrupt(&mut self, state: &SharedState, missed: usize) {
+        if self.sink.is_some() {
+            state
+                .notifications_dropped
+                .fetch_add((missed + self.pending.len()) as u64, Ordering::Relaxed);
+            state
+                .notifications_interrupted
+                .store(true, Ordering::Release);
+        }
+        *self = Self::new(None);
+    }
+
+    fn push(&mut self, state: &SharedState, note: Notification) {
+        if self.replay_progress.is_some() {
+            self.stage(state, Arc::new(note));
+        } else if let Some(tx) = self.sink.as_ref() {
+            match tx.try_send(note) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => self.interrupt(state, 1),
+                Err(TrySendError::Closed(_)) => self.sink = None,
+            }
+        } else if state.notifications_interrupted.load(Ordering::Acquire) {
+            state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn replay(&mut self, state: &SharedState, notes: Vec<Arc<Notification>>) {
+        for note in notes {
+            self.stage(state, note);
+        }
+    }
+
+    fn stage(&mut self, state: &SharedState, note: Arc<Notification>) {
+        if self.sink.is_none() {
+            state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Budget for two full staged batches, including ready/end notices.
+        // New wire traffic shares this bound while it waits behind a replay.
+        let bytes = chat::json_weight(&note.params) + note.method.len();
+        if self.pending.len() >= 2 * (chat::EVENT_CAPACITY + 2)
+            || self.bytes + bytes > 2 * chat::BUFFER_BYTES
+        {
+            self.interrupt(state, 1);
+            return;
+        }
+        if self.pending.is_empty() {
+            self.replay_progress = Some(Instant::now());
+        }
+        self.bytes += bytes;
+        self.pending.push_back((note, bytes));
+    }
+
+    async fn deliver_one(&mut self, state: &SharedState) {
+        let tx = self.sink.as_ref().expect("replay has a receiver").clone();
+        let elapsed = self.replay_progress.expect("replay is active").elapsed();
+        let wait = state.request_timeout.saturating_sub(elapsed);
+        match tokio::time::timeout(wait, tx.reserve_owned()).await {
+            Ok(Ok(permit)) => {
+                if let Some((note, bytes)) = self.pending.pop_front() {
+                    self.bytes -= bytes;
+                    permit.send(Arc::unwrap_or_clone(note));
+                    self.replay_progress = Some(Instant::now());
+                } else {
+                    // The receiver has space after the tail of the replay.
+                    // Ordinary notifications can use try_send again.
+                    self.replay_progress = None;
                 }
             }
+            Ok(Err(_)) => {
+                // The caller dropped its receiver.
+                *self = Self::new(None);
+            }
+            Err(_) if self.pending.is_empty() => self.replay_progress = None,
+            Err(_) => self.interrupt(state, 0),
         }
     }
 }
@@ -312,6 +515,213 @@ pub struct Client {
 }
 
 impl Client {
+    pub(crate) fn chat_routes(&self) -> &Routes {
+        &self.state.chat_routes
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.state.request_timeout
+    }
+
+    pub(crate) fn connection_error(&self) -> Option<Error> {
+        self.state
+            .terminal_error
+            .lock()
+            .expect("terminal_error mutex poisoned")
+            .clone()
+    }
+
+    fn default_chat_deadline(&self) -> Result<Instant, Error> {
+        Instant::now()
+            .checked_add(self.request_timeout())
+            .ok_or(Error::Usage("request timeout is too large"))
+    }
+
+    fn check_chat_send(&self, session: &str, text: &str) -> Result<(), Error> {
+        chat::check_session(session)?;
+        self.state.check_granted("chat.send_text")?;
+        if text.trim().is_empty() || text.len() > 64 * 1024 {
+            return Err(Error::Usage("invalid chat text (empty or exceeds 64 KiB)"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_chat_turn(&self, session: &str, text: &str) -> Result<(), ChatError> {
+        self.check_chat_send(session, text)?;
+        for operation in ["chat.lookup", "chat.subscribe", "chat.unsubscribe"] {
+            self.state.check_granted(operation)?;
+        }
+        Ok(())
+    }
+
+    /// Return whether an explicitly named P3 side chat exists.
+    pub async fn lookup_side_chat(&self, session: &str) -> Result<bool, ChatError> {
+        self.lookup_side_chat_until(session, self.default_chat_deadline()?)
+            .await
+    }
+
+    pub(crate) async fn lookup_side_chat_until(
+        &self,
+        session: &str,
+        deadline: Instant,
+    ) -> Result<bool, ChatError> {
+        chat::check_session(session)?;
+        self.state.check_granted("chat.lookup")?;
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout.into());
+        }
+        let (tx, rx) = oneshot::channel();
+        let value = tokio::time::timeout_at(deadline, async {
+            let reserved = self
+                .reserve_request("chat.lookup", &json!({"session_id":session}))
+                .await?;
+            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline))?;
+            rx.await.map_err(|_| self.state.terminal_or_closed())?
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        chat::check_destination(&value, session)?;
+        value["exists"]
+            .as_bool()
+            .ok_or(ChatError::InvalidResponse("missing boolean exists"))
+    }
+
+    /// Send once. After enqueue, cancellation or a lost or invalid
+    /// acknowledgement can leave the outcome unknown.
+    pub async fn send_chat_text(
+        &self,
+        session: &str,
+        text: &str,
+    ) -> Result<ChatAck, ChatSendError> {
+        let deadline = self
+            .default_chat_deadline()
+            .map_err(ChatSendError::NotSent)?;
+        self.send_chat_text_until(session, text, deadline, None)
+            .await
+    }
+
+    pub(crate) async fn send_chat_text_until(
+        &self,
+        session: &str,
+        text: &str,
+        deadline: Instant,
+        existing: Option<&ChatSubscription>,
+    ) -> Result<ChatAck, ChatSendError> {
+        self.check_chat_send(session, text)
+            .map_err(ChatSendError::NotSent)?;
+        let params = json!({"session_id":session,"text":text});
+        let reserved =
+            tokio::time::timeout_at(deadline, self.reserve_request("chat.send_text", &params))
+                .await
+                .map_err(|_| ChatSendError::NotSent(Error::Timeout))?
+                .map_err(ChatSendError::NotSent)?;
+        let (tx, rx) = oneshot::channel();
+        {
+            // Serialize admission with the reader recording a terminal reason.
+            // The caller can have waited for writer space since observing ready.
+            let _route_guard = existing.map(|_| {
+                self.chat_routes()
+                    .lock()
+                    .expect("chat routes mutex poisoned")
+            });
+            if let Some(stream) = existing {
+                stream
+                    .check_open()
+                    .map_err(ChatSendError::SubscriptionEnded)?;
+            }
+            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline))
+                .map_err(ChatSendError::NotSent)?;
+        }
+        let value = tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| ChatSendError::after_enqueue(Error::Timeout))?
+            .map_err(|_| ChatSendError::after_enqueue(self.state.terminal_or_closed()))?
+            .map_err(ChatSendError::after_enqueue)?;
+        ChatAck::parse(value, session).map_err(ChatSendError::OutcomeUnknown)
+    }
+
+    /// Open a bounded stream for one side chat and await broker readiness.
+    /// The request timeout includes enqueue, the reply and the ready notice.
+    /// A connection admits up to 32 opening, active or retiring streams. Each
+    /// stream buffers up to 64 events with a 2 MiB budget for JSON values.
+    /// Overflow ends it with [`ChatError::SlowConsumer`].
+    /// Both `chat.subscribe` and `chat.unsubscribe` must be granted.
+    pub async fn subscribe_chat(&self, session: &str) -> Result<ChatSubscription, ChatError> {
+        let stream = self
+            .subscribe_chat_until(session, self.default_chat_deadline()?)
+            .await?;
+        stream.check_open()?;
+        Ok(stream)
+    }
+
+    pub(crate) async fn subscribe_chat_until(
+        &self,
+        session: &str,
+        deadline: Instant,
+    ) -> Result<ChatSubscription, ChatError> {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout.into());
+        }
+        chat::check_session(session)?;
+        self.state.check_granted("chat.subscribe")?;
+        self.state.check_granted("chat.unsubscribe")?;
+        let permit = Arc::clone(&self.state.chat_slots)
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity)?;
+        let (tx, rx) = oneshot::channel();
+        tokio::time::timeout_at(deadline, async {
+            let reserved = self
+                .reserve_request("chat.subscribe", &json!({"session_id":session}))
+                .await?;
+            let entry = PendingEntry::ChatSubscribe(ChatOpen::new(session, permit, tx));
+            self.enqueue_reserved(reserved, entry, Some(deadline))?;
+            let opened = rx.await.map_err(|_| self.state.terminal_or_closed())??;
+            opened
+                .ready
+                .await
+                .map_err(|_| self.state.terminal_or_closed())??;
+            opened.stream.buffered_events()?;
+            Ok(opened.stream)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    pub(crate) async fn release_chat(&self, id: &str, session: &str) -> Result<(), ChatError> {
+        let params = json!({"subscription_id": id});
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.enqueue(
+                "chat.unsubscribe",
+                &params,
+                PendingEntry::ChatUnsubscribe(tx),
+            )
+            .await?;
+            match rx.await.map_err(|_| self.state.terminal_or_closed())? {
+                Ok(result) => {
+                    chat::check_destination(&result, session)?;
+                    if result["unsubscribed"] != true || result["subscription_id"] != id {
+                        return Err(ChatError::InvalidResponse(
+                            "invalid unsubscribe acknowledgement",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Err(Error::Rpc(rpc))
+                    if rpc.data.as_ref().is_some_and(|v| v["kind"] == "not_found") =>
+                {
+                    return Ok(())
+                }
+                // The broker refused to start its cleanup task. Wait before
+                // retrying while retaining this subscription's cleanup slot.
+                Err(Error::Rpc(rpc)) if rpc.data.as_ref().is_some_and(|v| v["kind"] == "busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     /// Current number of outbound request IDs awaiting responses, including
     /// timed-out or abandoned requests whose late replies have not arrived.
     pub fn pending_count(&self) -> usize {
@@ -377,7 +787,20 @@ impl Client {
         self.state.check_granted(method)?;
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(timeout, async {
-            self.enqueue(method, &params, PendingEntry::Rpc(tx)).await?;
+            let entry = match method {
+                "chat.subscribe" if params["session_id"].is_string() => PendingEntry::RawChatOpen {
+                    session: params["session_id"].as_str().unwrap().to_owned(),
+                    tx,
+                },
+                "chat.unsubscribe" if params["subscription_id"].is_string() => {
+                    PendingEntry::RawChatClose {
+                        id: params["subscription_id"].as_str().unwrap().to_owned(),
+                        tx,
+                    }
+                }
+                _ => PendingEntry::Rpc(tx),
+            };
+            self.enqueue(method, &params, entry).await?;
             rx.await.map_err(|_| self.state.terminal_or_closed())?
         })
         .await
@@ -478,6 +901,15 @@ impl Client {
         params: &Value,
         entry: PendingEntry,
     ) -> Result<String, Error> {
+        let reserved = self.reserve_request(method, params).await?;
+        self.enqueue_reserved(reserved, entry, None)
+    }
+
+    async fn reserve_request(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<ReservedRequest<'_>, Error> {
         // Serialize outside the locks. Reject a frame that cannot fit even with
         // the shortest ID before waiting for queue capacity.
         let method_json = serde_json::to_vec(method)
@@ -494,6 +926,24 @@ impl Client {
             .reserve()
             .await
             .map_err(|_| self.state.terminal_or_closed())?;
+        Ok(ReservedRequest {
+            method_json,
+            params_json,
+            permit,
+        })
+    }
+
+    fn enqueue_reserved(
+        &self,
+        reserved: ReservedRequest<'_>,
+        entry: PendingEntry,
+        deadline: Option<Instant>,
+    ) -> Result<String, Error> {
+        let ReservedRequest {
+            method_json,
+            params_json,
+            permit,
+        } = reserved;
         let mut pending = self.state.pending.lock().expect("pending mutex poisoned");
         if let Some(err) = self
             .state
@@ -504,7 +954,16 @@ impl Client {
         {
             return Err(err);
         }
-        if pending.len() >= self.state.max_pending_requests {
+        // A live subscription reserves capacity for its single cleanup RPC.
+        // Saturated ordinary calls cannot strand its broker-side stream.
+        if pending.len() >= self.state.max_pending_requests
+            && !matches!(entry, PendingEntry::ChatUnsubscribe(_))
+            && pending
+                .values()
+                .filter(|v| !matches!(v, PendingEntry::ChatUnsubscribe(_)))
+                .count()
+                >= self.state.max_pending_requests
+        {
             return Err(Error::Capacity);
         }
         let mut last_id = self.state.last_id.lock().expect("last_id mutex poisoned");
@@ -512,6 +971,9 @@ impl Client {
         let id = format_peer_id(next);
         // The exact size check consumes no ID on failure.
         let bytes = encode_request(&id, &method_json, &params_json)?;
+        if deadline.is_some_and(|t| Instant::now() >= t) {
+            return Err(Error::Timeout);
+        }
         *last_id = next;
         pending.insert(id.clone(), entry);
         permit.send(OutboundFrame { bytes });
@@ -619,6 +1081,8 @@ impl Connection {
             role,
             last_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),
+            chat_routes: Mutex::new(HashMap::new()),
+            chat_slots: Arc::new(Semaphore::new(chat::MAX_SUBSCRIPTIONS)),
             max_pending_requests: config.max_pending_requests,
             request_timeout: config.request_timeout,
             terminal_error: Mutex::new(None),
@@ -795,34 +1259,51 @@ async fn run_reader(
     state: Arc<SharedState>,
     client: Client,
     provider: Option<Arc<dyn Provider>>,
-    mut notification_tx: Option<mpsc::Sender<Notification>>,
+    notification_tx: Option<mpsc::Sender<Notification>>,
     max_concurrent_callbacks: usize,
     partial_frame_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let mut shutdown_rx = shutdown_tx.subscribe();
     let mut last_core_id: u64 = 0;
+    let mut chat_routing = ChatRouting::default();
+    let mut raw_notes = RawNotifications::new(notification_tx);
     let mut handlers: JoinSet<()> = JoinSet::new();
 
-    while !*shutdown_rx.borrow_and_update() {
+    'reader: while !*shutdown_rx.borrow_and_update() {
         // Reap any completed handler tasks to prevent unbounded JoinSet growth.
         while handlers.try_join_next().is_some() {}
 
-        let read_res = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+        // A reserve becoming ready must not cancel a partially read frame.
+        let incoming = wire::recv_frame_with_timeout(&sock, Some(partial_frame_timeout));
+        tokio::pin!(incoming);
+        let read_res = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() { break 'reader; }
                 }
-                continue;
+                _ = raw_notes.deliver_one(&state), if raw_notes.replay_progress.is_some() => (),
+                res = &mut incoming => break res,
             }
-            res = wire::recv_frame_with_timeout(&sock, Some(partial_frame_timeout)) => res,
         };
 
         match read_res {
             Ok(None) => {
-                // Clean EOF at a frame boundary.
-                state.fail_all_pending(&state.terminal_or_closed());
+                // On peer EOF, let an active receiver finish the committed
+                // replay. Local shutdown and the stalled-receiver timeout
+                // both terminate this drain.
+                let err = state.record_error(Error::ConnectionClosed);
+                state.fail_all_pending(&err);
+                handlers.abort_all();
+                let _ = sock.get_ref().shutdown(Shutdown::Both);
+                while !raw_notes.pending.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = raw_notes.deliver_one(&state) => (),
+                    }
+                }
                 break;
             }
             Err(wire_err) => {
@@ -839,7 +1320,8 @@ async fn run_reader(
                     &state,
                     &client,
                     &provider,
-                    &mut notification_tx,
+                    &mut raw_notes,
+                    &mut chat_routing,
                     max_concurrent_callbacks,
                     &mut last_core_id,
                     &mut handlers,
@@ -853,6 +1335,9 @@ async fn run_reader(
         }
     }
 
+    if !raw_notes.pending.is_empty() {
+        raw_notes.interrupt(&state, 0);
+    }
     let err = state.record_error(Error::ConnectionClosed);
     let _ = sock.get_ref().shutdown(Shutdown::Both);
     let _ = shutdown_tx.send(true);
@@ -868,7 +1353,8 @@ fn dispatch_incoming(
     state: &Arc<SharedState>,
     client: &Client,
     provider: &Option<Arc<dyn Provider>>,
-    notification_tx: &mut Option<mpsc::Sender<Notification>>,
+    raw_notes: &mut RawNotifications,
+    chat_routing: &mut ChatRouting,
     max_concurrent_callbacks: usize,
     last_core_id: &mut u64,
     handlers: &mut JoinSet<()>,
@@ -894,26 +1380,10 @@ fn dispatch_incoming(
                     }
                 }
             }
-            if let Some(tx) = notification_tx.as_ref() {
-                match tx.try_send(Notification { method, params }) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        // Never stall the reader. Ending the stream is the
-                        // explicit interruption; the consumer decides recovery.
-                        *notification_tx = None;
-                        state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
-                        state
-                            .notifications_interrupted
-                            .store(true, Ordering::Release);
-                    }
-                    Err(TrySendError::Closed(_)) => {
-                        // The application stopped listening.
-                        *notification_tx = None;
-                    }
-                }
-            } else if state.notifications_interrupted.load(Ordering::Acquire) {
-                state.notifications_dropped.fetch_add(1, Ordering::Relaxed);
+            if state.route_chat(chat_routing, &method, &params) {
+                return Ok(());
             }
+            raw_notes.push(state, Notification { method, params });
             Ok(())
         }
         JsonRpcMessage::Request { id, method, params } => {
@@ -978,13 +1448,56 @@ fn dispatch_incoming(
                 return Err(Error::Wire(WireError::UnmatchedResponse { id, had_fd }));
             };
 
+            if fd.is_some() && !matches!(entry, PendingEntry::TransferOpen { .. }) {
+                let err = Error::Wire(WireError::UnexpectedFd);
+                entry.fail(err.clone());
+                return Err(err);
+            }
             match entry {
-                PendingEntry::Rpc(tx) => {
-                    if fd.is_some() {
-                        drop(fd);
-                        let err = Error::Wire(WireError::UnexpectedFd);
-                        let _ = tx.send(Err(err.clone()));
-                        return Err(err);
+                PendingEntry::Rpc(tx) | PendingEntry::ChatUnsubscribe(tx) => {
+                    let _ = tx.send(Ok(result));
+                    Ok(())
+                }
+                PendingEntry::ChatSubscribe(open) => {
+                    let more = state.open_counts(&open.session) != (0, 0);
+                    let notes = chat_routing.finish_open(
+                        &open.session,
+                        result["subscription_id"].as_str(),
+                        true,
+                        more,
+                    );
+                    open.accept(client, result, notes);
+                    Ok(())
+                }
+                PendingEntry::RawChatOpen { session, tx } => {
+                    let more = state.open_counts(&session) != (0, 0);
+                    let id = result["subscription_id"].as_str();
+                    let notes = chat_routing.finish_open(&session, id, false, more);
+                    if let Some(id) = id.filter(|_| {
+                        raw_notes.sink.is_some()
+                            && chat::check_destination(&result, &session).is_ok()
+                    }) {
+                        if !notes.terminated {
+                            // P3 bounds active calls/streams on a peer. Fence a
+                            // nonconforming peer before its raw-ID set can grow.
+                            if chat_routing.raw_ids.len() >= MAX_PENDING_CALLS {
+                                raw_notes.interrupt(state, 1);
+                                chat_routing.raw_ids.clear();
+                            } else {
+                                chat_routing.raw_ids.insert(id.to_owned());
+                            }
+                        }
+                        match notes.into_notices() {
+                            Ok(notes) => raw_notes.replay(state, notes),
+                            Err(_) => raw_notes.interrupt(state, 1),
+                        }
+                    }
+                    let _ = tx.send(Ok(result));
+                    Ok(())
+                }
+                PendingEntry::RawChatClose { id, tx } => {
+                    if result["unsubscribed"] == true && result["subscription_id"] == id {
+                        chat_routing.raw_ids.remove(&id);
                     }
                     let _ = tx.send(Ok(result));
                     Ok(())
@@ -1057,14 +1570,7 @@ fn dispatch_incoming(
                 drop(fd);
                 let err = Error::Wire(WireError::UnexpectedFd);
                 if let Some(entry) = entry {
-                    match entry {
-                        PendingEntry::Rpc(tx) => {
-                            let _ = tx.send(Err(err.clone()));
-                        }
-                        PendingEntry::TransferOpen { tx, .. } => {
-                            let _ = tx.send(Err(err.clone()));
-                        }
-                    }
+                    entry.fail(err.clone());
                 }
                 return Err(err);
             }
@@ -1074,14 +1580,15 @@ fn dispatch_incoming(
                     had_fd: false,
                 }));
             };
-            match entry {
-                PendingEntry::Rpc(tx) => {
-                    let _ = tx.send(Err(Error::Rpc(error)));
-                }
-                PendingEntry::TransferOpen { tx, .. } => {
-                    let _ = tx.send(Err(Error::Rpc(error)));
-                }
+            if let Some(session) = entry.open_session() {
+                chat_routing.finish_open(
+                    session,
+                    None,
+                    false,
+                    state.open_counts(session) != (0, 0),
+                );
             }
+            entry.fail(Error::Rpc(error));
             Ok(())
         }
     }

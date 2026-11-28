@@ -1,0 +1,1175 @@
+//! Tracked turns over a socketpair, using the P3 broker envelopes and the
+//! message rows, self-parent deltas and statuses from the pinned SDK.
+
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use amused_sdk::wire::{recv_frame, send_frame};
+use amused_sdk::{
+    ChatError, ChatSendError, ChatTurn, ChatTurnError, Client, ClientConfig, Connection, Error,
+    Role,
+};
+use serde_json::{json, Value};
+use tokio::io::unix::AsyncFd;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+const GUARD: Duration = Duration::from_secs(5);
+const OPERATIONS: &[&str] = &[
+    "chat.lookup",
+    "chat.subscribe",
+    "chat.send_text",
+    "chat.unsubscribe",
+    "status.get",
+];
+
+struct Peer(AsyncFd<UnixStream>);
+
+impl Peer {
+    async fn connect() -> (Self, Connection) {
+        Self::connect_with(ClientConfig::default(), OPERATIONS).await
+    }
+
+    async fn connect_with(config: ClientConfig, operations: &[&str]) -> (Self, Connection) {
+        let (server, client) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let peer = Self(AsyncFd::new(server).unwrap());
+        let handshake = async {
+            let hello = peer.request("hello").await;
+            peer.result(
+                &hello,
+                json!({"version":1,"role":"client","grants":{
+                    "operations":operations
+                }}),
+            )
+            .await;
+        };
+        let (conn, ()) = tokio::join!(
+            Connection::from_stream_with_config(client, Role::Client, None, config),
+            handshake,
+        );
+        (peer, conn.unwrap())
+    }
+
+    async fn request(&self, method: &str) -> Value {
+        let request = timeout(GUARD, recv_frame(&self.0))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {method}"))
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(request["method"], method);
+        request
+    }
+
+    async fn frame(&self, frame: Value) {
+        send_frame(&self.0, &frame, None, None).await.unwrap();
+    }
+
+    async fn result(&self, req: &Value, result: Value) {
+        self.frame(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+            .await;
+    }
+
+    async fn lookup(&self, exists: bool) {
+        let req = self.request("chat.lookup").await;
+        assert_eq!(req["params"], json!({"session_id":"S1"}));
+        self.result(
+            &req,
+            json!({"session_id":"S1","main":false,"exists":exists}),
+        )
+        .await;
+    }
+
+    async fn note(&self, method: &str, mut params: Value) {
+        params["session_id"] = json!("S1");
+        params["subscription_id"] = json!("sub-1");
+        params["main"] = json!(false);
+        self.frame(json!({"jsonrpc":"2.0","method":method,"params":params}))
+            .await;
+    }
+
+    async fn subscribe(&self) {
+        let req = self.request("chat.subscribe").await;
+        self.result(
+            &req,
+            json!({"session_id":"S1","main":false,"subscription_id":"sub-1"}),
+        )
+        .await;
+        self.note("chat.ready", json!({})).await;
+    }
+
+    async fn send_request(&self) -> Value {
+        let req = self.request("chat.send_text").await;
+        assert_eq!(req["params"]["session_id"], "S1");
+        assert_eq!(req["params"]["text"], "question");
+        req
+    }
+
+    async fn ack(&self, req: &Value) {
+        self.result(
+            req,
+            json!({"session_id":"S1","message_id":"U1","is_thread":true,
+                                "reply_to_message_id":"alias"}),
+        )
+        .await;
+    }
+
+    async fn event(&self, name: &str, seq: u64, mut payload: Value) {
+        if payload.get("session_id").is_none() {
+            payload["session_id"] = json!("S1");
+        }
+        self.note(
+            "chat.event",
+            json!({"event":{"type":"event","event":name,"seq":seq,"payload":payload}}),
+        )
+        .await;
+    }
+
+    async fn unsubscribed(&self) {
+        let req = self.request("chat.unsubscribe").await;
+        assert_eq!(req["params"]["subscription_id"], "sub-1");
+        self.result(
+            &req,
+            json!({"session_id":"S1","main":false,"subscription_id":"sub-1","unsubscribed":true}),
+        )
+        .await;
+    }
+
+    // A second send still in the writer queue would arrive before the status call.
+    async fn check_connection(&self, conn: &Connection) {
+        let client = conn.client();
+        let (status, ()) = tokio::join!(client.status_get(), async {
+            let req = self.request("status.get").await;
+            self.result(&req, json!("usable")).await;
+        });
+        assert_eq!(status.unwrap(), "usable");
+    }
+}
+
+fn start(conn: &Connection, duration: Duration) -> JoinHandle<Result<ChatTurn, ChatTurnError>> {
+    let client = conn.client();
+    tokio::spawn(async move { client.send_chat_turn("S1", "question", duration).await })
+}
+
+#[tokio::test]
+async fn existing_thread_routes_events_received_before_ack() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let send = peer.send_request().await;
+
+    // Live numbering can be ahead of all persisted rows. Only our user
+    // row opens the window for parentless events in this shared chat.
+    peer.event("task.status", 99, json!({"status":"completed"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        89,
+        json!({"id":"old","parent_message_id":"other-user","content":"stale"}),
+    )
+    .await;
+    peer.event("message.user", 90, json!({"id":"alias","role":"user"}))
+        .await;
+    peer.event(
+        "delta.message_done",
+        100,
+        json!({"message_id":"old","display_text":"stale correction"}),
+    )
+    .await;
+    peer.event("agent.status", 101, json!({"activity_code":"thinking"}))
+        .await;
+    peer.event("delta.message_start", 102, json!({"message_id":"A1"}))
+        .await;
+    let delta = json!({"message_id":"A1","parent_message_id":"A1","text":"Four"});
+    peer.event("delta.text_append", 103, delta.clone()).await;
+    peer.event("delta.text_append", 103, delta).await;
+    peer.event(
+        "delta.message_start",
+        104,
+        json!({"message_id":"foreign","parent_message_id":"elsewhere"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        91,
+        json!({"id":"foreign","content":"foreign"}),
+    )
+    .await;
+    peer.event("message.user", 92, json!({"id":"other-user"}))
+        .await;
+    peer.event("message.user", 90, json!({"id":"alias"})).await;
+    peer.event(
+        "message.assistant",
+        93,
+        json!({"id":"other-reply","content":"other"}),
+    )
+    .await;
+    peer.event("task.status", 105, json!({"status":"completed"}))
+        .await;
+    peer.event(
+        "delta.text_append",
+        106,
+        json!({"message_id":"A1","parent_message_id":"A1","text":"."}),
+    )
+    .await;
+    peer.event("delta.message_done", 107, json!({"message_id":"A1"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        94,
+        json!({"message_id":"A2","reply_to_message_id":"A1",
+        "display_text":"draft","display_text_ready":false}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        108,
+        json!({"status":"completed","reply_to_message_id":"U1"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        999,
+        json!({"message_id":"A2","session_id":"wrong-chat","content":"wrong"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        95,
+        json!({"message_id":"A2","content":"early final row"}),
+    )
+    .await;
+    peer.event("message.assistant", 96, json!({"message_id":"A2","transcript":{"messages":[
+        {"role":"assistant","id":"elsewhere","content":[{"type":"text","text":"unrelated"}]},
+        {"role":"assistant","id":"A2","content":[{"type":"text","text":" Corrected\u{1b}"},{"type":"image"},{"type":"text","text":"row "}]}
+    ]}})).await;
+    peer.ack(&send).await;
+    let turn = opening.await.unwrap().unwrap();
+    assert_eq!(turn.ack.message_id, "U1");
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.text, "Four.\n\nCorrected\nrow");
+    assert_eq!(reply.message_ids, ["A1", "A2"]);
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn overflow_before_ack_invalidates_a_complete_looking_prefix() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"id":"A","parent_message_id":"U1","content":"early"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        1,
+        json!({"status":"completed","parent_message_id":"U1"}),
+    )
+    .await;
+    for seq in 2..=70 {
+        peer.event(
+            "agent.status",
+            seq,
+            json!({"activity_code":"working","parent_message_id":"U1"}),
+        )
+        .await;
+    }
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    assert_eq!(turn.ack.message_id, "U1");
+    assert!(matches!(
+        turn.wait().await,
+        Err(ChatTurnError::Chat(ChatError::SlowConsumer))
+    ));
+    peer.unsubscribed().await;
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn existing_thread_requires_ready_before_sending() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    let req = peer.request("chat.subscribe").await;
+    peer.result(
+        &req,
+        json!({"session_id":"S1","main":false,"subscription_id":"sub-1"}),
+    )
+    .await;
+    peer.note(
+        "chat.terminated",
+        json!({"reason":"error","error_kind":"HttpStreamError","status":503}),
+    )
+    .await;
+    assert!(matches!(
+        opening.await.unwrap(),
+        Err(ChatTurnError::Chat(ChatError::Terminated {
+            status: Some(503),
+            ..
+        }))
+    ));
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn fresh_ack_is_available_before_subscription_and_survives_failure() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(false).await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    // Hold even the subscribe response until the caller has inspected the ACK.
+    let turn = timeout(Duration::from_secs(1), opening)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.ack.session_id, "S1");
+    assert_eq!(turn.ack.message_id, "U1");
+    let req = peer.request("chat.subscribe").await;
+    peer.frame(
+        json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"stream failed"}}),
+    )
+    .await;
+    assert!(matches!(
+        turn.wait().await,
+        Err(ChatTurnError::Chat(ChatError::Client(Error::Rpc(_))))
+    ));
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn fresh_missed_reply_expires_and_never_resends() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_millis(300));
+    peer.lookup(false).await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.subscribe().await;
+    // The total deadline releases the stream even when the caller delays wait().
+    peer.unsubscribed().await;
+    assert_eq!(turn.ack.message_id, "U1");
+    assert!(matches!(turn.wait().await, Err(ChatTurnError::Timeout)));
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn fresh_thread_accepts_parentless_replies_and_waits_for_running_tasks() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(false).await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.subscribe().await;
+    peer.event(
+        "delta.text_append",
+        1,
+        json!({"message_id":"A","parent_message_id":"A","text":"interim"}),
+    )
+    .await;
+    peer.event("delta.message_done", 2, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"task_id":"old-task","status":"completed"}),
+    )
+    .await;
+    peer.event("task.status", 4, json!({"task_id":"t1","status":"running"}))
+        .await;
+    peer.event("task.status", 5, json!({"task_id":"t2","status":"running"}))
+        .await;
+    peer.event(
+        "task.status",
+        6,
+        json!({"task_id":"t1","status":"completed"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"message_id":"A","display_text":"final"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        7,
+        json!({"task_id":"t2","status":"completed"}),
+    )
+    .await;
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.text, "final");
+    assert_eq!(reply.message_ids, ["A"]);
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn working_status_blocks_quiet_completion() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_secs(10));
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event("agent.status", 1, json!({"activity_code":"working"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        2,
+        json!({"id":"A","content":"interim"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        2,
+        json!({"parent_message_id":"foreign","status":"completed"}),
+    )
+    .await;
+    sleep(Duration::from_millis(3200)).await;
+    peer.event(
+        "message.assistant",
+        3,
+        json!({"id":"A","display_text":"final"}),
+    )
+    .await;
+    peer.event("task.status", 3, json!({"status":"completed"}))
+        .await;
+    assert_eq!(turn.wait().await.unwrap().text, "final");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn completed_text_settles_without_a_terminal_status() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_secs(10));
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"id":"A","reply_to_message_id":"U1","content":"quiet"}),
+    )
+    .await;
+    assert_eq!(turn.wait().await.unwrap().text, "quiet");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn send_deadline_reports_unknown_and_drains_late_ack() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_millis(300));
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    assert!(matches!(
+        opening.await.unwrap(),
+        Err(ChatTurnError::Send(ChatSendError::OutcomeUnknown(_)))
+    ));
+    peer.ack(&req).await;
+    peer.unsubscribed().await;
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn cancelling_wait_releases_subscription() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_secs(60));
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let wait = tokio::spawn(opening.await.unwrap().unwrap().wait());
+    tokio::task::yield_now().await;
+    wait.abort();
+    assert!(wait.await.unwrap_err().is_cancelled());
+    peer.unsubscribed().await;
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn accumulated_delta_text_has_a_byte_limit() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.event(
+        "delta.text_append",
+        1,
+        json!({"message_id":"A","parent_message_id":"U1","text":"é".repeat(32768)}),
+    )
+    .await;
+    peer.event("delta.text_append", 2, json!({"message_id":"A","text":"!"}))
+        .await;
+    assert!(matches!(
+        turn.wait().await,
+        Err(ChatTurnError::Limit("reply text bytes"))
+    ));
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn saved_row_links_a_start_seen_before_our_user_row() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, Duration::from_secs(1));
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event(
+        "message.assistant",
+        2,
+        json!({"id":"A","reply_to_message_id":"U1","display_text":"answer"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        2,
+        json!({"reply_to_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let reply = opening.await.unwrap().unwrap().wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["A"]);
+    assert_eq!(reply.text, "answer");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn linked_final_delta_supplies_the_reply_without_a_saved_row() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event(
+        "delta.message_done",
+        2,
+        json!({"message_id":"A","reply_to_message_id":"U1","display_text":"answer"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"reply_to_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    assert_eq!(turn.ack.message_id, "U1");
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["A"]);
+    assert_eq!(reply.text, "answer");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn saved_row_links_an_unassigned_child_and_its_later_updates() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("delta.message_start", 1, json!({"message_id":"child"}))
+        .await;
+    peer.event(
+        "delta.text_append",
+        2,
+        json!({"message_id":"child","parent_message_id":"child","text":"unassigned"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"id":"first","parent_message_id":"U1","content":"first"}),
+    )
+    .await;
+    peer.event("message.assistant", 2, json!({"id":"child","parent_message_id":"first","content":"draft","display_text_ready":false})).await;
+    peer.event("message.user", 3, json!({"id":"another-user"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        4,
+        json!({"id":"child","content":"final"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let reply = opening.await.unwrap().unwrap().wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["first", "child"]);
+    assert_eq!(reply.text, "first\n\nfinal");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn foreign_parentless_start_stays_foreign_after_our_anchor() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("message.user", 1, json!({"id":"U-other"})).await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A-other"}))
+        .await;
+    peer.event("message.user", 2, json!({"id":"U1"})).await;
+    peer.event(
+        "delta.text_append",
+        2,
+        json!({"message_id":"A-other","parent_message_id":"A-other","text":"theirs"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        3,
+        json!({"id":"A-other","parent_message_id":"A-other","content":"self-parent correction"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        4,
+        json!({"id":"A-other","content":"theirs"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        5,
+        json!({"id":"A-me","content":"mine"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let reply = opening.await.unwrap().unwrap().wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["A-me"]);
+    assert_eq!(reply.text, "mine");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn an_explicit_foreign_parent_prevents_later_reassignment() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("delta.message_start", 1, json!({"message_id":"disputed"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"id":"disputed","parent_message_id":"U-other","content":"theirs"}),
+    )
+    .await;
+    peer.event("message.user", 2, json!({"id":"U1"})).await;
+    peer.event(
+        "message.assistant",
+        3,
+        json!({"id":"disputed","parent_message_id":"U1","content":"contradiction"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        4,
+        json!({"id":"A","parent_message_id":"U1","content":"mine"}),
+    )
+    .await;
+    peer.event(
+        "delta.message_done",
+        2,
+        json!({"message_id":"disputed","parent_message_id":"U1","display_text":"contradiction"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let reply = opening.await.unwrap().unwrap().wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["A"]);
+    assert_eq!(reply.text, "mine");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn contradictory_parent_on_an_accepted_message_interrupts_the_turn() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"id":"A","parent_message_id":"U1","content":"first claim"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        2,
+        json!({"id":"A","parent_message_id":"U-other","content":"second claim"}),
+    )
+    .await;
+    peer.ack(&req).await;
+    let result = opening.await.unwrap().unwrap().wait().await;
+    assert!(matches!(
+        result,
+        Err(ChatTurnError::Chat(ChatError::InvalidResponse(_)))
+    ));
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn saturated_foreign_history_still_accepts_explicit_links() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    for seq in 1..=257 {
+        peer.event(
+            "message.assistant",
+            seq,
+            json!({"id":format!("other-{seq}"),"parent_message_id":"U-other","content":"old"}),
+        )
+        .await;
+        if seq % 16 == 0 {
+            // Pace the reader and follower independently of socket buffering.
+            peer.check_connection(&conn).await;
+            tokio::task::yield_now().await;
+        }
+    }
+    peer.event("message.user", 258, json!({"id":"U1"})).await;
+    peer.event(
+        "message.assistant",
+        259,
+        json!({"id":"other-1","content":"old correction"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        260,
+        json!({"id":"other-257","content":"old correction"}),
+    )
+    .await;
+    peer.event(
+        "message.assistant",
+        261,
+        json!({"id":"A-me","parent_message_id":"U1","content":"mine"}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        1,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.message_ids, ["A-me"]);
+    assert_eq!(reply.text, "mine");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn ready_then_terminated_before_open_resumes_does_not_send() {
+    for reply_first in [true, false] {
+        let (peer, conn) = Peer::connect().await;
+        let client = conn.client();
+        let mut opening = Box::pin(client.send_chat_turn("S1", "question", GUARD));
+        tokio::select! {
+            result = &mut opening => panic!("completed before lookup: {result:?}"),
+            () = peer.lookup(true) => (),
+        }
+        let req = tokio::select! {
+            result = &mut opening => panic!("completed before subscribe: {result:?}"),
+            req = peer.request("chat.subscribe") => req,
+        };
+        let result = json!({"session_id":"S1","main":false,"subscription_id":"sub-1"});
+        if reply_first {
+            peer.result(&req, result.clone()).await;
+        }
+        peer.note("chat.ready", json!({})).await;
+        peer.note("chat.terminated", json!({"reason":"closed"}))
+            .await;
+        if !reply_first {
+            peer.result(&req, result).await;
+        }
+        // The reader has received all preceding frames when it delivers this reply.
+        peer.check_connection(&conn).await;
+        assert!(
+            matches!(timeout(Duration::from_millis(500), opening).await.unwrap(),
+            Err(ChatTurnError::Chat(ChatError::Terminated { reason, .. })) if reason == "closed")
+        );
+        peer.check_connection(&conn).await;
+    }
+}
+
+#[tokio::test]
+async fn thirty_four_pre_ack_events_survive_and_settle_without_a_persisted_row() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    for seq in 2..=31 {
+        peer.event(
+            "delta.text_append",
+            seq,
+            json!({"message_id":"A","parent_message_id":"A","text":"x"}),
+        )
+        .await;
+    }
+    peer.event("delta.message_done", 32, json!({"message_id":"A"}))
+        .await;
+    peer.event("task.status", 33, json!({"status":"completed"}))
+        .await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let mut waiting = Box::pin(turn.wait());
+    assert!(timeout(Duration::from_millis(25), &mut waiting)
+        .await
+        .is_err());
+    let reply = waiting.await.unwrap();
+    assert_eq!(reply.message_ids, ["A"]);
+    assert_eq!(reply.text, "x".repeat(30));
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn post_ack_persisted_correction_supersedes_completed_delta() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    peer.event(
+        "delta.text_append",
+        1,
+        json!({"message_id":"A","parent_message_id":"U1","text":"draft"}),
+    )
+    .await;
+    peer.event("delta.message_done", 2, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "task.status",
+        3,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    sleep(Duration::from_millis(25)).await;
+    peer.event(
+        "message.assistant",
+        1,
+        json!({"message_id":"A","display_text":"corrected"}),
+    )
+    .await;
+    let reply = timeout(Duration::from_secs(1), turn.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.text, "corrected");
+    assert_eq!(reply.message_ids, ["A"]);
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn ordered_eof_preserves_only_already_complete_replies() {
+    for (persisted, finished) in [(true, true), (true, false), (false, true)] {
+        let (peer, conn) = Peer::connect().await;
+        let opening = start(&conn, GUARD);
+        peer.lookup(true).await;
+        peer.subscribe().await;
+        let req = peer.send_request().await;
+        peer.event(
+            "delta.text_append",
+            1,
+            json!({"message_id":"A","parent_message_id":"U1","text":"draft"}),
+        )
+        .await;
+        if persisted {
+            peer.event(
+                "message.assistant",
+                1,
+                json!({"id":"A","display_text":"persisted"}),
+            )
+            .await;
+        }
+        peer.event(
+            "delta.message_done",
+            2,
+            json!({"message_id":"A","display_text":"draft"}),
+        )
+        .await;
+        if finished {
+            peer.event(
+                "task.status",
+                3,
+                json!({"status":"completed","parent_message_id":"U1"}),
+            )
+            .await;
+        }
+        peer.note("chat.terminated", json!({"reason":"closed"}))
+            .await;
+        peer.ack(&req).await;
+        let turn = opening.await.unwrap().unwrap();
+        assert_eq!(turn.ack.message_id, "U1");
+        let result = timeout(Duration::from_millis(500), turn.wait())
+            .await
+            .unwrap();
+        if persisted && finished {
+            assert_eq!(result.unwrap().text, "persisted");
+        } else {
+            assert!(
+                matches!(result, Err(ChatTurnError::Chat(ChatError::Terminated { reason, .. })) if reason == "closed")
+            );
+        }
+        peer.check_connection(&conn).await;
+    }
+}
+
+#[tokio::test]
+async fn fresh_subscription_drains_a_complete_reply_that_ends_during_open() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(false).await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let sub = peer.request("chat.subscribe").await;
+    peer.note("chat.ready", json!({})).await;
+    peer.event("message.assistant", 1, json!({"id":"A","content":"mine"}))
+        .await;
+    peer.event(
+        "task.status",
+        1,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    peer.note("chat.terminated", json!({"reason":"closed"}))
+        .await;
+    peer.result(
+        &sub,
+        json!({"session_id":"S1","main":false,"subscription_id":"sub-1"}),
+    )
+    .await;
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.text, "mine");
+    assert_eq!(reply.message_ids, ["A"]);
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn missing_grants_and_invalid_inputs_fail_before_lookup() {
+    for denied in OPERATIONS
+        .iter()
+        .copied()
+        .filter(|op| op.starts_with("chat."))
+    {
+        let allowed: Vec<_> = OPERATIONS
+            .iter()
+            .copied()
+            .filter(|&op| op != denied)
+            .collect();
+        let (peer, conn) = Peer::connect_with(ClientConfig::default(), &allowed).await;
+        let result = conn
+            .client()
+            .send_chat_turn("S1", "question", Duration::from_millis(500))
+            .await;
+        assert!(
+            matches!(result, Err(ChatTurnError::Chat(ChatError::Client(Error::Denied { operation }))) if operation == denied)
+        );
+        peer.check_connection(&conn).await;
+    }
+    let (peer, conn) = Peer::connect().await;
+    let oversized = "é".repeat(32 * 1024 + 1);
+    for (session, text) in [("S1", " \t "), ("S1", oversized.as_str()), ("", "ok")] {
+        let result = conn
+            .client()
+            .send_chat_turn(session, text, Duration::from_millis(500))
+            .await;
+        assert!(matches!(
+            result,
+            Err(ChatTurnError::Send(ChatSendError::NotSent(Error::Usage(_))))
+        ));
+    }
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn caller_deadline_covers_each_phase_even_when_rpc_default_is_shorter() {
+    for exists in [true, false] {
+        let config = ClientConfig {
+            request_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let (peer, conn) = Peer::connect_with(config, OPERATIONS).await;
+        let opening = start(&conn, GUARD);
+        let lookup = peer.request("chat.lookup").await;
+        sleep(Duration::from_millis(150)).await;
+        peer.result(
+            &lookup,
+            json!({"session_id":"S1","main":false,"exists":exists}),
+        )
+        .await;
+        let delayed_subscription = || async {
+            let req = peer.request("chat.subscribe").await;
+            peer.result(
+                &req,
+                json!({"session_id":"S1","main":false,"subscription_id":"sub-1"}),
+            )
+            .await;
+            sleep(Duration::from_millis(150)).await;
+            peer.note("chat.ready", json!({})).await;
+        };
+        if exists {
+            delayed_subscription().await;
+        }
+        let send = peer.send_request().await;
+        sleep(Duration::from_millis(150)).await;
+        peer.ack(&send).await;
+        let turn = opening.await.unwrap().unwrap();
+        if !exists {
+            delayed_subscription().await;
+        }
+        peer.event(
+            "message.assistant",
+            1,
+            json!({"id":"A","parent_message_id":"U1","content":"reply"}),
+        )
+        .await;
+        peer.event(
+            "task.status",
+            1,
+            json!({"parent_message_id":"U1","status":"completed"}),
+        )
+        .await;
+        assert_eq!(turn.wait().await.unwrap().text, "reply");
+        peer.unsubscribed().await;
+    }
+}
+
+// Leave the peer's receive socket undrained and fill the one-slot writer
+// queue. Cancelling a blocked notification does not allocate a request ID.
+async fn fill_writer(client: &Client) -> usize {
+    let filler = "x".repeat(128 * 1024);
+    for count in 0..64 {
+        let queued = timeout(
+            Duration::from_millis(25),
+            client.notify("turn-test.fill", json!({"pad":&filler})),
+        )
+        .await;
+        match queued {
+            Ok(result) => result.unwrap(),
+            Err(_) => return count,
+        }
+    }
+    panic!("writer never blocked");
+}
+
+#[tokio::test]
+async fn deadline_while_send_is_queued_for_admission_is_not_sent() {
+    let config = ClientConfig {
+        write_queue_capacity: 1,
+        ..Default::default()
+    };
+    let (peer, conn) = Peer::connect_with(config, OPERATIONS).await;
+    let client = conn.client();
+    let opening = start(&conn, Duration::from_millis(500));
+    let lookup = peer.request("chat.lookup").await;
+    assert_eq!(lookup["id"], "p2");
+    let count = fill_writer(&client).await;
+    peer.result(
+        &lookup,
+        json!({"session_id":"S1","main":false,"exists":false}),
+    )
+    .await;
+    assert!(matches!(
+        opening.await.unwrap(),
+        Err(ChatTurnError::Send(ChatSendError::NotSent(Error::Timeout)))
+    ));
+    assert_eq!(client.pending_count(), 0);
+    for _ in 0..count {
+        peer.request("turn-test.fill").await;
+    }
+    let (status, ()) = tokio::join!(client.status_get(), async {
+        let req = peer.request("status.get").await;
+        assert_eq!(req["id"], "p3");
+        peer.result(&req, json!("usable")).await;
+    });
+    assert_eq!(status.unwrap(), "usable");
+}
+
+#[tokio::test]
+async fn subscription_ending_while_send_waits_for_admission_prevents_send() {
+    let config = ClientConfig {
+        write_queue_capacity: 1,
+        ..Default::default()
+    };
+    let (peer, conn) = Peer::connect_with(config, OPERATIONS).await;
+    let client = conn.client();
+    let barrier = tokio::spawn(async move { client.status_get().await });
+    let status = peer.request("status.get").await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    let sub = peer.request("chat.subscribe").await;
+    peer.result(
+        &sub,
+        json!({"session_id":"S1","main":false,"subscription_id":"sub-1"}),
+    )
+    .await;
+    let count = fill_writer(&conn.client()).await;
+    peer.note("chat.ready", json!({})).await;
+    // Let send reach writer admission. The status reply confirms that the reader
+    // has processed the termination before we make space for any queued send.
+    sleep(Duration::from_millis(25)).await;
+    peer.note("chat.terminated", json!({"reason":"closed"}))
+        .await;
+    peer.result(&status, json!("ended")).await;
+    assert_eq!(barrier.await.unwrap().unwrap(), "ended");
+    for _ in 0..count {
+        peer.request("turn-test.fill").await;
+    }
+    assert!(
+        matches!(timeout(Duration::from_secs(1), opening).await.unwrap().unwrap(),
+        Err(ChatTurnError::Chat(ChatError::Terminated { reason, .. })) if reason == "closed")
+    );
+    peer.check_connection(&conn).await;
+}
