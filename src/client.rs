@@ -678,8 +678,20 @@ impl Client {
         self.check_chat_send(session, text)
             .map_err(ChatSendError::NotSent)?;
         let params = json!({"session_id":session,"text":text});
+        let value = self
+            .send_text_rpc_until(&params, deadline, existing)
+            .await?;
+        ChatAck::parse(value, session).map_err(ChatSendError::OutcomeUnknown)
+    }
+
+    pub(crate) async fn send_text_rpc_until(
+        &self,
+        params: &Value,
+        deadline: Instant,
+        existing: Option<&ChatSubscription>,
+    ) -> Result<Value, ChatSendError> {
         let reserved =
-            tokio::time::timeout_at(deadline, self.reserve_request("chat.send_text", &params))
+            tokio::time::timeout_at(deadline, self.reserve_request("chat.send_text", params))
                 .await
                 .map_err(|_| ChatSendError::NotSent(Error::Timeout))?
                 .map_err(ChatSendError::NotSent)?;
@@ -700,12 +712,11 @@ impl Client {
             self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline), None)
                 .map_err(ChatSendError::NotSent)?;
         }
-        let value = tokio::time::timeout_at(deadline, rx)
+        tokio::time::timeout_at(deadline, rx)
             .await
             .map_err(|_| ChatSendError::after_enqueue(Error::Timeout))?
             .map_err(|_| ChatSendError::after_enqueue(self.state.terminal_or_closed()))?
-            .map_err(ChatSendError::after_enqueue)?;
-        ChatAck::parse(value, session).map_err(ChatSendError::OutcomeUnknown)
+            .map_err(ChatSendError::after_enqueue)
     }
 
     /// Open a bounded stream for one side chat and await broker readiness.
@@ -917,23 +928,7 @@ impl Client {
         params: TransferOpenParams,
         deadline: Instant,
     ) -> Result<ReservedTransfer, TransferError> {
-        if Instant::now() >= deadline {
-            return Err(TransferError::NotDispatched(Error::Timeout));
-        }
-        self.state
-            .check_granted(params.operation())
-            .map_err(TransferError::NotDispatched)?;
-        if params
-            .expected_bytes()
-            .is_some_and(|n| n > params.byte_limit())
-        {
-            return Err(TransferError::NotDispatched(Error::Usage(
-                "expected byte count exceeds operation limit",
-            )));
-        }
-        if let Some(err) = self.connection_error() {
-            return Err(TransferError::NotDispatched(err));
-        }
+        self.check_transfer(&params, deadline)?;
         let slot = self
             .state
             .transfer_slots
@@ -946,6 +941,40 @@ impl Client {
             deadline,
             slot: Arc::new(slot),
         })
+    }
+
+    pub(crate) async fn wait_disconnected(&self) -> Error {
+        self.state.writer_tx.closed().await;
+        self.state.terminal_or_closed()
+    }
+
+    pub(crate) fn require_grant(&self, operation: &str) -> Result<(), TransferError> {
+        self.state
+            .check_granted(operation)
+            .map_err(TransferError::NotDispatched)
+    }
+
+    fn check_transfer(
+        &self,
+        params: &TransferOpenParams,
+        deadline: Instant,
+    ) -> Result<(), TransferError> {
+        if Instant::now() >= deadline {
+            return Err(TransferError::NotDispatched(Error::Timeout));
+        }
+        self.require_grant(params.operation())?;
+        if params
+            .expected_bytes()
+            .is_some_and(|n| n > params.byte_limit())
+        {
+            return Err(TransferError::NotDispatched(Error::Usage(
+                "expected byte count exceeds operation limit",
+            )));
+        }
+        if let Some(err) = self.connection_error() {
+            return Err(TransferError::NotDispatched(err));
+        }
+        Ok(())
     }
 
     pub(crate) fn cancel_managed(&self, id: &str) {
@@ -1185,12 +1214,18 @@ impl Client {
 /// A local slot can cover staging before an open enters the writer queue.
 pub(crate) struct ReservedTransfer {
     client: Client,
-    params: TransferOpenParams,
+    pub(crate) params: TransferOpenParams,
     deadline: Instant,
     slot: Arc<OwnedSemaphorePermit>,
 }
 
 impl ReservedTransfer {
+    pub(crate) fn retarget(&mut self, params: TransferOpenParams) -> Result<(), TransferError> {
+        self.client.check_transfer(&params, self.deadline)?;
+        self.params = params;
+        Ok(())
+    }
+
     pub(crate) fn slot(&self) -> Arc<OwnedSemaphorePermit> {
         self.slot.clone()
     }

@@ -6,6 +6,7 @@ pub mod chat;
 pub mod client;
 pub mod error;
 mod file_transfer;
+mod image_upload;
 pub mod pipe;
 pub mod rpc;
 pub mod transfer;

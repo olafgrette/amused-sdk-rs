@@ -47,9 +47,21 @@ let receipt = client.download_to_path(
 println!("Downloaded {} bytes", receipt.bytes);
 ```
 
-For uploads, pass an async reader to `upload_from`. Use `vm_upload` to create a file or `chat_image` to send one image and its text in a single side-chat message. The transfer receipt contains the VM path or the Muse message acknowledgement in `result`. A VM upload can reach the server as bytes arrive. Image and voice sends require source confirmation first. If control is lost once a remote write is possible, the SDK returns `OutcomeUnknown`. Inspect the destination before deciding whether to send again.
+For uploads, pass an async reader to `upload_from`. Use `vm_upload` to create a VM file. The same `chat_image` call handles any supported image size.
 
-`ChatImageWithOptions` and `ChatVoice` take an explicit `MediaDestination` and an optional reply modality. Use `ChatTts` with the assistant message ID to download its speech audio. Replacing an existing VM file requires `VmUploadOverwrite`. The file helpers and the broker enforce byte limits even when the length is unknown. The limits are 256 MiB for VM files, 2 MiB for image and voice input, and 64 MiB for TTS.
+```rust
+let params = TransferOpenParams::chat_image(session, prompt, "image/png", None);
+let sent = client.upload_from(params, &mut reader, timeout).await?;
+println!("Muse accepted message {}", sent.result["message_id"]);
+```
+
+Images up to and including 2 MiB go inline with the prompt. For larger images up to 256 MiB, the SDK uploads the original bytes to `amused/<session-id>/<uuid>.<ext>`, or `amused/main/<uuid>.<ext>` for main chat. It then sends one message to that chat with the VM path followed by the original prompt. The file persists in the VM. The reference, optional filename and prompt must fit together in the 64 KiB message limit.
+
+Inline delivery needs the `chat.image` grant. VM delivery also needs `vm.upload` and `chat.send_text`. For an unknown length, the SDK reads up to 2 MiB plus one byte before it knows which grants apply. Supply the exact length to skip that read.
+
+The image receipt gives the original byte count and Muse's message acknowledgement in `result`. A VM-backed message also includes `result["vm_path"]`. If the upload outcome is unknown, the error identifies the attempted path. If the VM confirms the file but the message fails, `TransferError::ImageMessage` carries the confirmed path and a `ChatSendError` distinguishing a refusal, a local failure and a lost acknowledgement. Inspect an uncertain outcome before retrying. Both steps share the supplied timeout.
+
+`ChatImageWithOptions` and `ChatVoice` take an explicit `MediaDestination` and an optional reply modality. Use `ChatTts` with the assistant message ID to download its speech audio. Replacing an existing VM file requires `VmUploadOverwrite`. The wire limits are 256 MiB for VM files, 2 MiB for inline image and voice input, and 64 MiB for TTS. Direct pipe calls such as `begin_transfer` use the selected wire operation and its limit.
 
 For direct pipe access, call `begin_transfer` with an absolute deadline, then `open` on the returned handle. Once an upload source reaches EOF, close the pipe writer and call `source_done(bytes)`. To cancel a download, keep the reader open through `cancel().await` and `ended().await`, then drop it. Closing the reader earlier can make the broker report a broken pipe. For an upload, close the writer, request cancellation, and wait for the terminal decision. The broker can confirm success if the remote write finished before cancellation. Dropping the handle schedules cleanup on its connection.
 

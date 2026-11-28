@@ -24,6 +24,13 @@ pub struct TransferReceipt {
 /// Outcome of a managed transfer or one of its local operations.
 #[derive(Debug, Clone, Error)]
 pub enum TransferError {
+    /// The VM file was confirmed. The nested error describes the reference message.
+    #[error("image uploaded to {vm_path}; {source}")]
+    ImageMessage {
+        vm_path: String,
+        #[source]
+        source: crate::ChatSendError,
+    },
     #[error("transfer open was not dispatched: {0}")]
     NotDispatched(#[source] Error),
     #[error("transfer open rejected: {0}")]

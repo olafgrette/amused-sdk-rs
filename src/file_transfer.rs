@@ -11,13 +11,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 use tokio::time::{timeout_at, Instant};
 
+use crate::client::ReservedTransfer;
 use crate::transfer::{ManagedTransfer, TransferError, TransferReceipt};
 use crate::{Client, Error, PipeDirection, PipeReader, TransferOpenParams};
 
 const CHUNK_BYTES: usize = 32 * 1024;
 
 impl Client {
-    /// Copy a source into one upload pipe and wait for the broker's terminal receipt.
+    /// Upload a source and return its receipt. Chat images above the inline limit
+    /// are uploaded to the VM and referenced in a message to the original destination.
+    /// Its acknowledgement includes `vm_path`. Both steps share the original deadline.
     /// Enforce the operation limit while reading. Confirm the source only after EOF,
     /// length validation, and writer closure.
     /// A lost receipt can leave the remote outcome unknown.
@@ -28,9 +31,29 @@ impl Client {
         timeout: Duration,
     ) -> Result<TransferReceipt, TransferError> {
         let deadline = transfer_deadline(&params, PipeDirection::Write, timeout)?;
-        let expected = params.expected_bytes();
-        let limit = expected.unwrap_or_else(|| params.byte_limit());
-        let mut transfer = self.begin_transfer(params, deadline).await?;
+        if matches!(
+            params,
+            TransferOpenParams::ChatImage { .. } | TransferOpenParams::ChatImageWithOptions { .. }
+        ) && params
+            .expected_bytes()
+            .is_none_or(|bytes| bytes > params.byte_limit())
+        {
+            return self.route_image_upload(params, source, deadline).await;
+        }
+        self.reserve_transfer(params, deadline)?
+            .upload(source)
+            .await
+    }
+}
+
+impl ReservedTransfer {
+    pub(crate) async fn upload<R: AsyncRead + Unpin>(
+        self,
+        source: &mut R,
+    ) -> Result<TransferReceipt, TransferError> {
+        let expected = self.params.expected_bytes();
+        let limit = expected.unwrap_or_else(|| self.params.byte_limit());
+        let mut transfer = self.begin().await?;
         let opened = transfer.open().await?;
         let copy = async {
             // Owning the writer in this future closes it before source_done or cancel.
@@ -73,7 +96,9 @@ impl Client {
         }
         Ok(receipt)
     }
+}
 
+impl Client {
     /// Reserve a transfer slot and drain a download into private staging beside
     /// `destination`. Publish a new file after EOF, a matching success receipt,
     /// and successful local flush and sync.
