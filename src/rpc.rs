@@ -189,6 +189,29 @@ pub struct Notification {
     pub params: Value,
 }
 
+/// Media sends require an explicit destination, including for the main chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaDestination {
+    Main,
+    SideChat(String),
+}
+
+impl MediaDestination {
+    fn write_to(&self, params: &mut Map<String, Value>) {
+        match self {
+            Self::Main => params.insert("main".into(), Value::Bool(true)),
+            Self::SideChat(id) => params.insert("session_id".into(), Value::String(id.clone())),
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputModality {
+    Text,
+    Voice,
+}
+
 /// Parameters for a `transfer.open` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferOpenParams {
@@ -200,10 +223,33 @@ pub enum TransferOpenParams {
         vm_path: String,
         expected_bytes: Option<u64>,
     },
+    VmUploadOverwrite {
+        vm_path: String,
+        expected_bytes: Option<u64>,
+    },
     ChatImage {
         session_id: String,
         text: String,
         mime: String,
+        expected_bytes: Option<u64>,
+    },
+    ChatImageWithOptions {
+        destination: MediaDestination,
+        text: String,
+        mime: String,
+        filename: Option<String>,
+        output_modality: Option<OutputModality>,
+        expected_bytes: Option<u64>,
+    },
+    ChatVoice {
+        destination: MediaDestination,
+        text: Option<String>,
+        device: Option<String>,
+        output_modality: Option<OutputModality>,
+        expected_bytes: Option<u64>,
+    },
+    ChatTts {
+        message_id: String,
         expected_bytes: Option<u64>,
     },
 }
@@ -212,8 +258,10 @@ impl TransferOpenParams {
     pub fn operation(&self) -> &'static str {
         match self {
             Self::VmDownload { .. } => "vm.download",
-            Self::VmUpload { .. } => "vm.upload",
-            Self::ChatImage { .. } => "chat.image",
+            Self::VmUpload { .. } | Self::VmUploadOverwrite { .. } => "vm.upload",
+            Self::ChatImage { .. } | Self::ChatImageWithOptions { .. } => "chat.image",
+            Self::ChatVoice { .. } => "chat.voice",
+            Self::ChatTts { .. } => "chat.tts",
         }
     }
     pub fn vm_download(vm_path: impl Into<String>, expected_bytes: Option<u64>) -> Self {
@@ -246,8 +294,38 @@ impl TransferOpenParams {
 
     pub fn expected_direction(&self) -> PipeDirection {
         match self {
-            Self::VmDownload { .. } => PipeDirection::Read,
-            Self::VmUpload { .. } | Self::ChatImage { .. } => PipeDirection::Write,
+            Self::VmDownload { .. } | Self::ChatTts { .. } => PipeDirection::Read,
+            Self::VmUpload { .. }
+            | Self::VmUploadOverwrite { .. }
+            | Self::ChatImage { .. }
+            | Self::ChatImageWithOptions { .. }
+            | Self::ChatVoice { .. } => PipeDirection::Write,
+        }
+    }
+
+    /// Payload limit for this operation on the v1 broker.
+    pub fn byte_limit(&self) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        match self {
+            Self::VmDownload { .. } | Self::VmUpload { .. } | Self::VmUploadOverwrite { .. } => {
+                256 * MIB
+            }
+            Self::ChatImage { .. } | Self::ChatImageWithOptions { .. } | Self::ChatVoice { .. } => {
+                2 * MIB
+            }
+            Self::ChatTts { .. } => 64 * MIB,
+        }
+    }
+
+    pub fn expected_bytes(&self) -> Option<u64> {
+        match self {
+            Self::VmDownload { expected_bytes, .. }
+            | Self::VmUpload { expected_bytes, .. }
+            | Self::VmUploadOverwrite { expected_bytes, .. }
+            | Self::ChatImage { expected_bytes, .. }
+            | Self::ChatImageWithOptions { expected_bytes, .. }
+            | Self::ChatVoice { expected_bytes, .. }
+            | Self::ChatTts { expected_bytes, .. } => *expected_bytes,
         }
     }
 
@@ -255,37 +333,67 @@ impl TransferOpenParams {
         let mut obj = Map::new();
         obj.insert("op".into(), Value::from(self.operation()));
         match self {
-            Self::VmDownload {
-                vm_path,
-                expected_bytes,
-            } => {
+            Self::VmDownload { vm_path, .. } => {
                 obj.insert("source".into(), json!({ "vm_path": vm_path }));
-                if let Some(n) = expected_bytes {
-                    obj.insert("expected_bytes".into(), Value::from(*n));
-                }
             }
-            Self::VmUpload {
-                vm_path,
-                expected_bytes,
-            } => {
+            Self::VmUpload { vm_path, .. } | Self::VmUploadOverwrite { vm_path, .. } => {
                 obj.insert("vm_path".into(), Value::String(vm_path.clone()));
-                if let Some(n) = expected_bytes {
-                    obj.insert("expected_bytes".into(), Value::from(*n));
+                if matches!(self, Self::VmUploadOverwrite { .. }) {
+                    obj.insert("overwrite".into(), Value::Bool(true));
                 }
             }
             Self::ChatImage {
                 session_id,
                 text,
                 mime,
-                expected_bytes,
+                ..
             } => {
                 obj.insert("session_id".into(), Value::String(session_id.clone()));
                 obj.insert("text".into(), Value::String(text.clone()));
                 obj.insert("mime".into(), Value::String(mime.clone()));
-                if let Some(n) = expected_bytes {
-                    obj.insert("expected_bytes".into(), Value::from(*n));
+            }
+            Self::ChatImageWithOptions {
+                destination,
+                text,
+                mime,
+                filename,
+                output_modality,
+                ..
+            } => {
+                destination.write_to(&mut obj);
+                obj.insert("text".into(), json!(text));
+                obj.insert("mime".into(), json!(mime));
+                if let Some(name) = filename {
+                    obj.insert("filename".into(), json!(name));
+                }
+                if let Some(modality) = output_modality {
+                    obj.insert("output_modality".into(), json!(modality));
                 }
             }
+            Self::ChatVoice {
+                destination,
+                text,
+                device,
+                output_modality,
+                ..
+            } => {
+                destination.write_to(&mut obj);
+                if let Some(text) = text {
+                    obj.insert("text".into(), json!(text));
+                }
+                if let Some(device) = device {
+                    obj.insert("device".into(), json!(device));
+                }
+                if let Some(modality) = output_modality {
+                    obj.insert("output_modality".into(), json!(modality));
+                }
+            }
+            Self::ChatTts { message_id, .. } => {
+                obj.insert("message_id".into(), json!(message_id));
+            }
+        }
+        if let Some(n) = self.expected_bytes() {
+            obj.insert("expected_bytes".into(), n.into());
         }
         Value::Object(obj)
     }
@@ -474,6 +582,69 @@ impl JsonRpcMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_and_media_options_match_the_broker_contract() {
+        use MediaDestination::{Main, SideChat};
+        use TransferOpenParams::*;
+
+        let cases = [
+            (
+                VmUploadOverwrite {
+                    vm_path: "runs/report".into(),
+                    expected_bytes: Some(0),
+                },
+                PipeDirection::Write,
+                json!({"op":"vm.upload","vm_path":"runs/report","overwrite":true,"expected_bytes":0}),
+            ),
+            (
+                ChatImageWithOptions {
+                    destination: Main,
+                    text: "read this".into(),
+                    mime: "image/png".into(),
+                    filename: Some("figure.png".into()),
+                    output_modality: Some(OutputModality::Text),
+                    expected_bytes: None,
+                },
+                PipeDirection::Write,
+                json!({"op":"chat.image","main":true,"text":"read this","mime":"image/png","filename":"figure.png","output_modality":"text"}),
+            ),
+            (
+                ChatVoice {
+                    destination: SideChat("s1".into()),
+                    text: Some("transcribe".into()),
+                    device: Some("test-device".into()),
+                    output_modality: Some(OutputModality::Voice),
+                    expected_bytes: Some(12),
+                },
+                PipeDirection::Write,
+                json!({"op":"chat.voice","session_id":"s1","text":"transcribe","device":"test-device","output_modality":"voice","expected_bytes":12}),
+            ),
+            (
+                ChatVoice {
+                    destination: Main,
+                    text: None,
+                    device: None,
+                    output_modality: None,
+                    expected_bytes: None,
+                },
+                PipeDirection::Write,
+                json!({"op":"chat.voice","main":true}),
+            ),
+            (
+                ChatTts {
+                    message_id: "a1".into(),
+                    expected_bytes: None,
+                },
+                PipeDirection::Read,
+                json!({"op":"chat.tts","message_id":"a1"}),
+            ),
+        ];
+        for (params, direction, frame) in cases {
+            assert_eq!(params.expected_direction(), direction);
+            assert_eq!(params.to_json_params(), frame);
+        }
+    }
 
     #[test]
     fn invoke_request_requires_command_args_and_positive_timeout() {

@@ -16,7 +16,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -28,6 +28,9 @@ use crate::pipe::{PipeReader, PipeWriter};
 use crate::rpc::{
     format_peer_id, parse_prefixed_id, HelloResult, InvokeRequest, JsonRpcMessage, Notification,
     ProviderDescription, Role, TransferOpenParams, TransferOpenResult, PROTOCOL_VERSION,
+};
+use crate::transfer::{
+    ManagedTransfer, TransferError, TransferProgress, TransferRoute, MAX_BYTE_COUNT, MAX_TRANSFERS,
 };
 use crate::wire::{self, PipeDirection, RawFrame, MAX_FRAME_LEN};
 
@@ -73,10 +76,13 @@ pub struct ClientConfig {
     /// Maximum number of concurrent incoming provider callback tasks (`describe`/`invoke`).
     /// A request beyond this limit gets a `BUSY_ERROR_CODE` reply.
     pub max_concurrent_callbacks: usize,
-    /// Time allowed to enqueue and receive a reply for an RPC or transfer open.
+    /// Time allowed to enqueue and receive a reply for an RPC or raw transfer open.
+    /// Also bounds cleanup after the first managed cancellation, abandonment or
+    /// absolute deadline. Missing required replies then invalidate this connection.
     pub request_timeout: Duration,
     /// Optional channel receiving incoming raw notifications.
-    /// Notifications for a bound typed chat stream are routed to that stream.
+    /// Bound chat streams receive their own events. Managed transfers receive
+    /// their own terminal receipts. Raw opens still deliver receipts here.
     ///
     /// For ordinary wire notifications the reader uses `try_send`. If the
     /// channel is full, it drops its sender. The receiver sees EOF after the
@@ -253,7 +259,7 @@ enum PendingEntry {
     ChatUnsubscribe(oneshot::Sender<Result<Value, Error>>),
     TransferOpen {
         expected_direction: PipeDirection,
-        tx: oneshot::Sender<Result<OpenedTransfer, Error>>,
+        raw: Option<oneshot::Sender<Result<OpenedTransfer, Error>>>,
     },
 }
 
@@ -275,9 +281,11 @@ impl PendingEntry {
                 let _ = tx.send(Err(err));
             }
             Self::ChatSubscribe(open) => open.fail(err),
-            Self::TransferOpen { tx, .. } => {
+            Self::TransferOpen { raw: Some(tx), .. } => {
                 let _ = tx.send(Err(err));
             }
+            // The registered route revokes the managed pipe and publishes the failure.
+            Self::TransferOpen { raw: None, .. } => {}
         }
     }
 }
@@ -289,6 +297,9 @@ struct SharedState {
     pending: Mutex<HashMap<String, PendingEntry>>,
     chat_routes: Routes,
     chat_slots: Arc<Semaphore>,
+    transfers: Mutex<HashMap<String, TransferRoute>>,
+    transfer_slots: Arc<Semaphore>,
+    transfer_changed: Notify,
     max_pending_requests: usize,
     request_timeout: Duration,
     terminal_error: Mutex<Option<Error>>,
@@ -390,6 +401,55 @@ impl SharedState {
         (typed, raw)
     }
 
+    /// Drive all managed cancellations in the reader's select loop. Only four
+    /// records and one writer reservation can exist, including under backpressure.
+    async fn transfer_cleanup(&self) -> Error {
+        loop {
+            let changed = self.transfer_changed.notified();
+            let now = Instant::now();
+            let mut wake: Option<Instant> = None;
+            let mut cancel = None;
+            {
+                let mut routes = self.transfers.lock().expect("transfers mutex poisoned");
+                for (id, route) in routes.iter_mut() {
+                    let start = route.cancel_started.unwrap_or(route.deadline);
+                    let cutoff = start.checked_add(self.request_timeout).unwrap_or(start);
+                    if now >= cutoff {
+                        return Error::Timeout;
+                    }
+                    if now >= route.deadline {
+                        route.request_cancel();
+                    }
+                    let next = if route.cancel_started.is_some() {
+                        if !route.cancel_queued() && cancel.is_none() {
+                            cancel = Some(id.clone());
+                        }
+                        cutoff
+                    } else {
+                        route.deadline
+                    };
+                    wake = Some(wake.map_or(next, |prior| prior.min(next)));
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = changed => (),
+                _ = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => (),
+                reserved = self.writer_tx.reserve(), if cancel.is_some() => {
+                    let Ok(permit) = reserved else { return self.terminal_or_closed() };
+                    let id = cancel.expect("selected cancellation");
+                    let routes = self.transfers.lock().expect("transfers mutex poisoned");
+                    if let Some(route) = routes.get(&id) {
+                        let note = JsonRpcMessage::notification_value("transfer.cancel", json!({"transfer":id}));
+                        let bytes = encode_value(&note).expect("bounded cancellation frame");
+                        permit.send(OutboundFrame { bytes });
+                        route.mark_cancel_queued();
+                    }
+                }
+            }
+        }
+    }
+
     fn fail_all_pending(&self, err: &Error) {
         let drained: Vec<PendingEntry> = {
             let mut map = self.pending.lock().expect("pending mutex poisoned");
@@ -397,6 +457,14 @@ impl SharedState {
         };
         for entry in drained {
             entry.fail(err.clone());
+        }
+        for (_, route) in self
+            .transfers
+            .lock()
+            .expect("transfers mutex poisoned")
+            .drain()
+        {
+            route.fail(err.clone());
         }
         for (_, mut route) in self
             .chat_routes
@@ -575,7 +643,7 @@ impl Client {
             let reserved = self
                 .reserve_request("chat.lookup", &json!({"session_id":session}))
                 .await?;
-            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline))?;
+            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline), None)?;
             rx.await.map_err(|_| self.state.terminal_or_closed())?
         })
         .await
@@ -629,7 +697,7 @@ impl Client {
                     .check_open()
                     .map_err(ChatSendError::SubscriptionEnded)?;
             }
-            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline))
+            self.enqueue_reserved(reserved, PendingEntry::Rpc(tx), Some(deadline), None)
                 .map_err(ChatSendError::NotSent)?;
         }
         let value = tokio::time::timeout_at(deadline, rx)
@@ -674,7 +742,7 @@ impl Client {
                 .reserve_request("chat.subscribe", &json!({"session_id":session}))
                 .await?;
             let entry = PendingEntry::ChatSubscribe(ChatOpen::new(session, permit, tx));
-            self.enqueue_reserved(reserved, entry, Some(deadline))?;
+            self.enqueue_reserved(reserved, entry, Some(deadline), None)?;
             let opened = rx.await.map_err(|_| self.state.terminal_or_closed())??;
             opened
                 .ready
@@ -829,12 +897,105 @@ impl Client {
     /// An oversized notification fails locally with `Error::FrameTooLarge`
     /// and nothing is written.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), Error> {
+        self.notify_until(method, params, None, None).await
+    }
+
+    /// Admit a managed transfer. Its absolute deadline covers open admission,
+    /// pipe handoff, control notifications and the broker's terminal decision.
+    /// Up to four managed opens, active transfers or outstanding cleanups can
+    /// share a connection. The receipt is bound before the request is visible.
+    pub async fn begin_transfer(
+        &self,
+        params: TransferOpenParams,
+        deadline: Instant,
+    ) -> Result<ManagedTransfer, TransferError> {
+        self.reserve_transfer(params, deadline)?.begin().await
+    }
+
+    pub(crate) fn reserve_transfer(
+        &self,
+        params: TransferOpenParams,
+        deadline: Instant,
+    ) -> Result<ReservedTransfer, TransferError> {
+        if Instant::now() >= deadline {
+            return Err(TransferError::NotDispatched(Error::Timeout));
+        }
+        self.state
+            .check_granted(params.operation())
+            .map_err(TransferError::NotDispatched)?;
+        if params
+            .expected_bytes()
+            .is_some_and(|n| n > params.byte_limit())
+        {
+            return Err(TransferError::NotDispatched(Error::Usage(
+                "expected byte count exceeds operation limit",
+            )));
+        }
+        if let Some(err) = self.connection_error() {
+            return Err(TransferError::NotDispatched(err));
+        }
+        let slot = self
+            .state
+            .transfer_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TransferError::NotDispatched(Error::Capacity))?;
+        Ok(ReservedTransfer {
+            client: self.clone(),
+            params,
+            deadline,
+            slot: Arc::new(slot),
+        })
+    }
+
+    pub(crate) fn cancel_managed(&self, id: &str) {
+        if let Some(route) = self
+            .state
+            .transfers
+            .lock()
+            .expect("transfers mutex poisoned")
+            .get_mut(id)
+        {
+            route.request_cancel();
+            self.state.transfer_changed.notify_one();
+        }
+    }
+
+    pub(crate) async fn notify_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+        managed: Option<watch::Receiver<TransferProgress>>,
+    ) -> Result<(), Error> {
+        let confirmation = if method == "transfer.source_done" {
+            params["transfer"]
+                .as_str()
+                .zip(params["bytes"].as_u64().filter(|n| *n <= MAX_BYTE_COUNT))
+                .map(|(id, bytes)| {
+                    // Keep the managed identity across a wait for capacity. A
+                    // terminal can retire the route while this sender is parked.
+                    let tracked = managed.or_else(|| {
+                        self.state
+                            .transfers
+                            .lock()
+                            .expect("transfers mutex poisoned")
+                            .get(id)
+                            .map(TransferRoute::observe)
+                    });
+                    (id.to_owned(), bytes, tracked)
+                })
+        } else {
+            None
+        };
         let bytes = encode_value(&JsonRpcMessage::notification_value(method, params))?;
-        let permit =
-            tokio::time::timeout(self.state.request_timeout, self.state.writer_tx.reserve())
-                .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(|_| self.state.terminal_or_closed())?;
+        let reserve = self.state.writer_tx.reserve();
+        let permit = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, reserve).await,
+            None => tokio::time::timeout(self.state.request_timeout, reserve).await,
+        }
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| self.state.terminal_or_closed())?;
         let terminal = self
             .state
             .terminal_error
@@ -842,6 +1003,31 @@ impl Client {
             .expect("terminal_error mutex poisoned");
         if let Some(err) = terminal.as_ref() {
             return Err(err.clone());
+        }
+        if deadline.is_some_and(|t| Instant::now() >= t) {
+            return Err(Error::Timeout);
+        }
+        // Mark the possible media send at queue admission, including callers
+        // using the raw notification API with a managed transfer ID.
+        if let Some((id, count, tracked)) = confirmation {
+            if let Some(route) = self
+                .state
+                .transfers
+                .lock()
+                .expect("transfers mutex poisoned")
+                .get(&id)
+            {
+                return route.commit_source_done(count, || {
+                    permit.send(OutboundFrame { bytes });
+                });
+            }
+            if let Some(progress) = tracked {
+                // The reader has removed this ID. Never enqueue past its terminal.
+                return progress
+                    .borrow()
+                    .previous_source_done(count)
+                    .unwrap_or(Ok(()));
+            }
         }
         permit.send(OutboundFrame { bytes });
         Ok(())
@@ -871,7 +1057,7 @@ impl Client {
                 &json_params,
                 PendingEntry::TransferOpen {
                     expected_direction,
-                    tx,
+                    raw: Some(tx),
                 },
             ),
         )
@@ -902,7 +1088,7 @@ impl Client {
         entry: PendingEntry,
     ) -> Result<String, Error> {
         let reserved = self.reserve_request(method, params).await?;
-        self.enqueue_reserved(reserved, entry, None)
+        self.enqueue_reserved(reserved, entry, None, None)
     }
 
     async fn reserve_request(
@@ -938,6 +1124,7 @@ impl Client {
         reserved: ReservedRequest<'_>,
         entry: PendingEntry,
         deadline: Option<Instant>,
+        transfer: Option<TransferRoute>,
     ) -> Result<String, Error> {
         let ReservedRequest {
             method_json,
@@ -974,10 +1161,69 @@ impl Client {
         if deadline.is_some_and(|t| Instant::now() >= t) {
             return Err(Error::Timeout);
         }
+        // Hold the route lock through enqueue. A concurrent cancellation scan
+        // cannot queue the cancel ahead of its open.
+        let mut routes = transfer.as_ref().map(|_| {
+            self.state
+                .transfers
+                .lock()
+                .expect("transfers mutex poisoned")
+        });
+        if let (Some(routes), Some(route)) = (&mut routes, transfer) {
+            routes.insert(id.clone(), route);
+        }
         *last_id = next;
         pending.insert(id.clone(), entry);
         permit.send(OutboundFrame { bytes });
+        if routes.is_some() {
+            self.state.transfer_changed.notify_one();
+        }
         Ok(id)
+    }
+}
+
+/// A local slot can cover staging before an open enters the writer queue.
+pub(crate) struct ReservedTransfer {
+    client: Client,
+    params: TransferOpenParams,
+    deadline: Instant,
+    slot: Arc<OwnedSemaphorePermit>,
+}
+
+impl ReservedTransfer {
+    pub(crate) fn slot(&self) -> Arc<OwnedSemaphorePermit> {
+        self.slot.clone()
+    }
+
+    pub(crate) async fn begin(self) -> Result<ManagedTransfer, TransferError> {
+        let Self {
+            client,
+            params,
+            deadline,
+            slot,
+        } = self;
+        if Instant::now() >= deadline {
+            return Err(TransferError::NotDispatched(Error::Timeout));
+        }
+        let direction = params.expected_direction();
+        let streaming_upload = params.operation() == "vm.upload";
+        let params = params.to_json_params();
+        let reserved =
+            tokio::time::timeout_at(deadline, client.reserve_request("transfer.open", &params))
+                .await
+                .map_err(|_| TransferError::NotDispatched(Error::Timeout))?
+                .map_err(TransferError::NotDispatched)?;
+        let (route, progress) = TransferRoute::new(direction, streaming_upload, deadline, slot);
+        let entry = PendingEntry::TransferOpen {
+            expected_direction: direction,
+            raw: None,
+        };
+        let id = client
+            .enqueue_reserved(reserved, entry, Some(deadline), Some(route))
+            .map_err(TransferError::NotDispatched)?;
+        Ok(ManagedTransfer::new(
+            id, client, direction, deadline, progress,
+        ))
     }
 }
 
@@ -1083,6 +1329,9 @@ impl Connection {
             pending: Mutex::new(HashMap::new()),
             chat_routes: Mutex::new(HashMap::new()),
             chat_slots: Arc::new(Semaphore::new(chat::MAX_SUBSCRIPTIONS)),
+            transfers: Mutex::new(HashMap::new()),
+            transfer_slots: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            transfer_changed: Notify::new(),
             max_pending_requests: config.max_pending_requests,
             request_timeout: config.request_timeout,
             terminal_error: Mutex::new(None),
@@ -1270,6 +1519,8 @@ async fn run_reader(
     let mut raw_notes = RawNotifications::new(notification_tx);
     let mut handlers: JoinSet<()> = JoinSet::new();
 
+    let cleanup = state.transfer_cleanup();
+    tokio::pin!(cleanup);
     'reader: while !*shutdown_rx.borrow_and_update() {
         // Reap any completed handler tasks to prevent unbounded JoinSet growth.
         while handlers.try_join_next().is_some() {}
@@ -1284,7 +1535,8 @@ async fn run_reader(
                     if *shutdown_rx.borrow() { break 'reader; }
                 }
                 _ = raw_notes.deliver_one(&state), if raw_notes.replay_progress.is_some() => (),
-                res = &mut incoming => break res,
+                err = &mut cleanup => break Err(err),
+                res = &mut incoming => break res.map_err(Error::from),
             }
         };
 
@@ -1306,9 +1558,9 @@ async fn run_reader(
                 }
                 break;
             }
-            Err(wire_err) => {
+            Err(err) => {
                 if !*shutdown_rx.borrow() {
-                    let err = state.record_error(Error::Wire(wire_err));
+                    let err = state.record_error(err);
                     let _ = sock.get_ref().shutdown(Shutdown::Both);
                     state.fail_all_pending(&err);
                 }
@@ -1371,12 +1623,27 @@ fn dispatch_incoming(
             }
             if method == "transfer.ended" {
                 if let Some(id) = params.get("transfer").and_then(Value::as_str) {
-                    let pending = state.pending.lock().expect("pending mutex poisoned");
-                    if matches!(pending.get(id), Some(PendingEntry::TransferOpen { .. })) {
+                    if matches!(
+                        state
+                            .pending
+                            .lock()
+                            .expect("pending mutex poisoned")
+                            .get(id),
+                        Some(PendingEntry::TransferOpen { .. })
+                    ) {
                         return Err(WireError::TransferMetadataMismatch(format!(
                             "terminal event before open reply for {id}"
                         ))
                         .into());
+                    }
+                    let route = state
+                        .transfers
+                        .lock()
+                        .expect("transfers mutex poisoned")
+                        .remove(id);
+                    if let Some(route) = route {
+                        route.finish(params);
+                        return Ok(());
                     }
                 }
             }
@@ -1504,60 +1771,23 @@ fn dispatch_incoming(
                 }
                 PendingEntry::TransferOpen {
                     expected_direction,
-                    tx,
+                    raw,
                 } => {
-                    let Some(owned_fd) = fd else {
-                        let err = Error::Wire(WireError::MissingFd { transfer: id });
-                        let _ = tx.send(Err(err.clone()));
-                        return Err(err);
-                    };
-                    let meta = match TransferOpenResult::from_value(&result) {
-                        Ok(meta) => meta,
-                        Err(wire_err) => {
-                            drop(owned_fd);
-                            let err = Error::Wire(wire_err);
-                            let _ = tx.send(Err(err.clone()));
-                            return Err(err);
+                    let result = validate_open(&id, expected_direction, result, fd);
+                    let error = result.as_ref().err().cloned();
+                    if let Some(tx) = raw {
+                        let _ = tx.send(result);
+                    } else if let Ok(opened) = result {
+                        if let Some(route) = state
+                            .transfers
+                            .lock()
+                            .expect("transfers mutex poisoned")
+                            .get(&id)
+                        {
+                            route.offer(opened);
                         }
-                    };
-                    if meta.transfer != id {
-                        drop(owned_fd);
-                        let err = Error::Wire(WireError::TransferMetadataMismatch(format!(
-                            "expected transfer id '{id}', got '{}'",
-                            meta.transfer
-                        )));
-                        let _ = tx.send(Err(err.clone()));
-                        return Err(err);
                     }
-                    if meta.fd != expected_direction {
-                        drop(owned_fd);
-                        let err = Error::Wire(WireError::TransferMetadataMismatch(format!(
-                            "expected fd direction '{}', got '{}'",
-                            expected_direction.as_str(),
-                            meta.fd.as_str()
-                        )));
-                        let _ = tx.send(Err(err.clone()));
-                        return Err(err);
-                    }
-                    if let Err(wire_err) =
-                        wire::validate_pipe_fd(owned_fd.as_fd(), expected_direction)
-                    {
-                        drop(owned_fd);
-                        let err = Error::Wire(wire_err);
-                        let _ = tx.send(Err(err.clone()));
-                        return Err(err);
-                    }
-
-                    let opened = OpenedTransfer {
-                        id,
-                        direction: expected_direction,
-                        fd: owned_fd,
-                        raw_result: result,
-                    };
-                    // If the caller dropped PendingTransferOpen, `tx.send` returns Err(Ok(opened)),
-                    // which immediately drops `opened` and closes `owned_fd`.
-                    let _ = tx.send(Ok(opened));
-                    Ok(())
+                    error.map_or(Ok(()), Err)
                 }
             }
         }
@@ -1588,10 +1818,52 @@ fn dispatch_incoming(
                     state.open_counts(session) != (0, 0),
                 );
             }
+            if let Some(route) = state
+                .transfers
+                .lock()
+                .expect("transfers mutex poisoned")
+                .remove(&id)
+            {
+                route.fail(Error::Rpc(error.clone()));
+            }
             entry.fail(Error::Rpc(error));
             Ok(())
         }
     }
+}
+
+fn validate_open(
+    id: &str,
+    direction: PipeDirection,
+    result: Value,
+    fd: Option<OwnedFd>,
+) -> Result<OpenedTransfer, Error> {
+    let fd = fd.ok_or_else(|| WireError::MissingFd {
+        transfer: id.to_owned(),
+    })?;
+    let meta = TransferOpenResult::from_value(&result)?;
+    if meta.transfer != id {
+        return Err(WireError::TransferMetadataMismatch(format!(
+            "expected transfer id '{id}', got '{}'",
+            meta.transfer
+        ))
+        .into());
+    }
+    if meta.fd != direction {
+        return Err(WireError::TransferMetadataMismatch(format!(
+            "expected fd direction '{}', got '{}'",
+            direction.as_str(),
+            meta.fd.as_str()
+        ))
+        .into());
+    }
+    wire::validate_pipe_fd(fd.as_fd(), direction)?;
+    Ok(OpenedTransfer {
+        id: id.to_owned(),
+        direction,
+        fd,
+        raw_result: result,
+    })
 }
 
 async fn handle_incoming_request(

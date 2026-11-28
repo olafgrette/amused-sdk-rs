@@ -28,3 +28,29 @@ An assistant can finish streaming text before Muse publishes the saved message. 
 Each subscription buffers up to 64 events and charges their JSON values against a 2 MiB limit. On a busy shared chat, the turn also tracks which assistant message IDs belong to other users. If that history fills, each new reply must link to the acknowledged user message or to an assistant message already attributed to the turn.
 
 For a provider that only needs a receipt, call `client.send_chat_text(session_id, text)` inside its handler. Select the destination explicitly. Muse supplies no originating chat ID in the invocation.
+
+## VM files and chat media
+
+The broker grants VM file and media operations to the UID configured in `/etc/amused/operator`. The example provider runs under that UID and also has a namespace grant to publish its command. A provider with only a namespace grant can publish commands and call `status.get`. Check `client.granted_operations()` for the operations available to your process.
+
+Use the same client inside a provider callback to download the VM file named in its `source.vm_path` argument. Supply a new local path. The SDK stages the bytes in a private file in the destination directory and preserves its permissions on publication. Publication requires broker confirmation and successful local length and write checks.
+
+```rust
+use amused_sdk::TransferOpenParams;
+use std::{path::Path, time::Duration};
+
+let receipt = client.download_to_path(
+    TransferOpenParams::vm_download("artwork/output.png", None),
+    Path::new("output.png"),
+    Duration::from_secs(60),
+).await?;
+println!("Downloaded {} bytes", receipt.bytes);
+```
+
+For uploads, pass an async reader to `upload_from`. Use `vm_upload` to create a file or `chat_image` to send one image and its text in a single side-chat message. The transfer receipt contains the VM path or the Muse message acknowledgement in `result`. A VM upload can reach the server as bytes arrive. Image and voice sends require source confirmation first. If control is lost once a remote write is possible, the SDK returns `OutcomeUnknown`. Inspect the destination before deciding whether to send again.
+
+`ChatImageWithOptions` and `ChatVoice` take an explicit `MediaDestination` and an optional reply modality. Use `ChatTts` with the assistant message ID to download its speech audio. Replacing an existing VM file requires `VmUploadOverwrite`. The file helpers and the broker enforce byte limits even when the length is unknown. The limits are 256 MiB for VM files, 2 MiB for image and voice input, and 64 MiB for TTS.
+
+For direct pipe access, call `begin_transfer` with an absolute deadline, then `open` on the returned handle. Once an upload source reaches EOF, close the pipe writer and call `source_done(bytes)`. To cancel a download, keep the reader open through `cancel().await` and `ended().await`, then drop it. Closing the reader earlier can make the broker report a broken pipe. For an upload, close the writer, request cancellation, and wait for the terminal decision. The broker can confirm success if the remote write finished before cancellation. Dropping the handle schedules cleanup on its connection.
+
+After cancellation, handle drop, or deadline expiry, the SDK gives the broker one `ClientConfig::request_timeout` to deliver the missing decision. If that expires, the SDK closes the shared connection. This also interrupts other calls and subscriptions on it. A slow upstream acknowledgement can reach this limit. Allow time for that acknowledgement when choosing a transfer deadline and check an uncertain remote write before retrying.
