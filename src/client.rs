@@ -389,6 +389,18 @@ impl Client {
         self.call("status.get", json!({})).await
     }
 
+    /// Ask the broker to fetch this provider's complete description again.
+    /// Completion means the notification was queued. Use `status.get` to
+    /// observe publication to Muse.
+    pub async fn commands_changed(&self) -> Result<(), Error> {
+        if self.state.role != Role::Provider {
+            return Err(Error::Usage(
+                "commands_changed requires a provider connection",
+            ));
+        }
+        self.notify("provider.commands_changed", json!({})).await
+    }
+
     /// Send a JSON-RPC 2.0 notification (no response expected).
     ///
     /// An oversized notification fails locally with `Error::FrameTooLarge`

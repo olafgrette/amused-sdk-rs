@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::mem::{size_of, zeroed};
@@ -15,7 +17,6 @@ use amused_sdk::{
     Provider, ProviderDescription, Role, RpcError, TransferOpenParams, WireError,
 };
 use serde_json::{json, Value};
-use std::sync::RwLock as StdRwLock;
 use tempfile::tempdir;
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,12 +28,7 @@ async fn drain(mut pipe: amused_sdk::PipeReader) -> io::Result<Vec<u8>> {
 }
 use tokio::sync::mpsc;
 
-/// Serializes exact `/proc/self/fd` leak checks BEFORE Tokio runtimes are created
-/// so sibling tests cannot open/close epoll/eventfd descriptors concurrently.
-static FD_GATE: StdRwLock<()> = StdRwLock::new(());
-
-fn run_shared<F: std::future::Future<Output = ()>>(f: F) {
-    let _guard = FD_GATE.read().unwrap();
+fn run<F: std::future::Future<Output = ()>>(f: F) {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -40,20 +36,21 @@ fn run_shared<F: std::future::Future<Output = ()>>(f: F) {
         .block_on(f);
 }
 
-fn run_exclusive_fd_check<F: std::future::Future<Output = ()>>(f: F) {
-    let _guard = FD_GATE.write().unwrap();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let start_fds = count_open_fds();
-    rt.block_on(f);
-    assert_eq!(
-        count_open_fds(),
-        start_fds,
-        "open FD count did not return to baseline"
-    );
-    drop(rt);
+fn run_isolated_fd_check<F: std::future::Future<Output = ()>>(f: F) {
+    common::in_isolated_test(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start_fds = count_open_fds();
+        rt.block_on(f);
+        assert_eq!(
+            count_open_fds(),
+            start_fds,
+            "open FD count did not return to baseline"
+        );
+        drop(rt);
+    });
 }
 
 fn count_open_fds() -> usize {
@@ -156,15 +153,21 @@ fn test_grants_require_an_explicit_list_of_operation_names() {
         json!({"operations": "status.get"}),
         json!({"operations": [true]}),
         json!({"operations": [""]}),
+        json!({"operations": [], "namespaces": null}),
+        json!({"operations": [], "namespaces": [42]}),
     ] {
         let result = json!({"version": 1, "role": "client", "grants": grants});
         assert!(HelloResult::from_value(result).is_err());
     }
     let result = json!({"version": 1, "role": "client", "grants": {"operations": []}});
+    let older = HelloResult::from_value(result).unwrap();
+    assert!(older.operations.is_empty() && older.namespaces.is_empty());
+    let result = json!({"version": 1, "role": "provider",
+        "grants": {"operations": ["status.get"], "namespaces": ["p4"]}});
     assert!(HelloResult::from_value(result)
         .unwrap()
-        .operations
-        .is_empty());
+        .namespaces
+        .contains("p4"));
 }
 
 struct TestEchoProvider;
@@ -209,7 +212,7 @@ impl Provider for TestEchoProvider {
 
 #[test]
 fn test_plain_frame_and_fragmented_reads() {
-    run_shared(async {
+    run(async {
         let (a, b) = nonblocking_pair();
 
         let payload = json!({
@@ -238,7 +241,7 @@ fn test_plain_frame_and_fragmented_reads() {
 
 #[test]
 fn test_rpc_describe_and_nested_status_get_over_unix_socket() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let dir = tempdir().unwrap();
         let sock_path = dir.path().join("broker.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -390,7 +393,7 @@ fn test_rpc_describe_and_nested_status_get_over_unix_socket() {
 
 #[test]
 fn test_reverse_order_fds_notifications_fragmented_large_and_empty() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let (server_sock, client_stream) = UnixStream::pair().unwrap();
         server_sock.set_nonblocking(true).unwrap();
         let server_sock = AsyncFd::new(server_sock).unwrap();
@@ -577,7 +580,7 @@ fn test_reverse_order_fds_notifications_fragmented_large_and_empty() {
 
 #[test]
 fn test_malformed_fd_cases_reject_and_release_all_fds() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let start_fds = count_open_fds();
 
         // 1. Extra FD (2 FDs on byte 0)
@@ -856,7 +859,7 @@ fn test_malformed_fd_cases_reject_and_release_all_fds() {
 
 #[test]
 fn test_hello_version_rejection_and_abandoned_transfer_cleanup() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let start_fds = count_open_fds();
 
         // 1. Hello RPC error rejection (-32002)
@@ -956,7 +959,7 @@ fn test_hello_version_rejection_and_abandoned_transfer_cleanup() {
 
 #[test]
 fn test_repeated_exchanges_preserve_fd_count() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         for round in 0..20 {
             let (server_sock, client_stream) = UnixStream::pair().unwrap();
             server_sock.set_nonblocking(true).unwrap();
@@ -1045,7 +1048,7 @@ fn make_opath_fifo() -> (tempfile::TempDir, OwnedFd) {
 
 #[test]
 fn test_validate_pipe_fd_helpers() {
-    run_shared(async {
+    run(async {
         let (r, w) = make_pipe().unwrap();
         assert!(is_cloexec(r.as_fd()).unwrap());
         assert!(is_cloexec(w.as_fd()).unwrap());
@@ -1073,7 +1076,7 @@ fn test_validate_pipe_fd_helpers() {
 
 #[test]
 fn test_frame_bounds_malformed_json_and_id_rules() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let start_fds = count_open_fds();
 
         // 1. Length 0 with an FD on byte 0 -> InvalidFrameLength(0), FD closed.
@@ -1224,7 +1227,7 @@ fn test_frame_bounds_malformed_json_and_id_rules() {
 
 #[test]
 fn test_interop_provider_example_all_modes() {
-    run_shared(async {
+    run(async {
         let dir = tempdir().unwrap();
 
         // Helper to accept one connection on a fresh socket path.
@@ -1475,7 +1478,7 @@ fn test_interop_provider_example_all_modes() {
 
 #[test]
 fn test_cancel_during_enqueue_backpressure_does_not_leak_pending() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let (server_sock, client_stream) = UnixStream::pair().unwrap();
         // Shrink send buffer so a few large frames deterministically saturate the socket
         // and backpressure `writer_tx` (capacity 1).
@@ -1590,7 +1593,7 @@ fn test_cancel_during_enqueue_backpressure_does_not_leak_pending() {
 
 #[test]
 fn test_bounded_pending_calls_and_provider_callbacks() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let start_fds = count_open_fds();
 
         // 1. Bounded pending outbound requests
@@ -1754,7 +1757,7 @@ fn test_bounded_pending_calls_and_provider_callbacks() {
 
 #[test]
 fn test_partial_frame_timeout_without_closing_idle_provider() {
-    run_exclusive_fd_check(async {
+    run_isolated_fd_check(async {
         let (server_sock, client_stream) = UnixStream::pair().unwrap();
         server_sock.set_nonblocking(true).unwrap();
         let server_sock = AsyncFd::new(server_sock).unwrap();

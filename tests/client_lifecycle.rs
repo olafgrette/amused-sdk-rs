@@ -2,6 +2,8 @@
 //! request deadlines, notification interruption, role checks, grants, and
 //! shutdown cancellation. Each case runs against an in-process socketpair peer.
 
+mod common;
+
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,31 +24,15 @@ fn open_fds() -> usize {
 }
 
 fn run<F: std::future::Future<Output = ()>>(f: F) {
-    // A mutex cannot stop the parallel test harness from opening its own FDs.
-    // Run each measured case in a separate process with one test thread.
-    let thread = std::thread::current();
-    let case = thread.name().expect("named test thread");
-    if std::env::var("AMUSED_LIFECYCLE_CASE").as_deref() != Ok(case) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", case, "--test-threads=1", "--nocapture"])
-            .env("AMUSED_LIFECYCLE_CASE", case)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed;"),
-            "{case}: {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    let before = open_fds();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(f);
-    assert_eq!(open_fds(), before, "descriptor count changed");
+    common::in_isolated_test(|| {
+        let before = open_fds();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f);
+        assert_eq!(open_fds(), before, "descriptor count changed");
+    });
 }
 
 type Peer = AsyncFd<UnixStream>;
@@ -102,6 +88,28 @@ fn invoke(id: &str, command: &str) -> Value {
 
 fn big_string() -> String {
     "a".repeat(MAX_FRAME_LEN + 1)
+}
+
+#[test]
+fn only_providers_announce_catalog_changes() {
+    run(async {
+        for role in [Role::Client, Role::Provider] {
+            let (peer, conn) = connect(role, &[], None, ClientConfig::default()).await;
+            let change = conn.client().commands_changed().await;
+            if role == Role::Provider {
+                change.unwrap();
+                assert_eq!(
+                    recv(&peer).await,
+                    json!({"jsonrpc":"2.0",
+                    "method":"provider.commands_changed","params":{}})
+                );
+            } else {
+                assert!(matches!(change, Err(Error::Usage(_))));
+            }
+            drop(peer);
+            conn.wait_closed().await.unwrap();
+        }
+    });
 }
 
 #[test]

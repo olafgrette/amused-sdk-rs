@@ -26,6 +26,8 @@ pub struct HelloResult {
     pub role: Option<Role>,
     /// Operations explicitly granted to this Unix peer by the broker.
     pub operations: BTreeSet<String>,
+    /// Command namespaces granted at handshake. Older brokers omit this field.
+    pub namespaces: BTreeSet<String>,
     pub raw: Value,
 }
 
@@ -58,28 +60,36 @@ impl HelloResult {
             .get("grants")
             .and_then(Value::as_object)
             .ok_or_else(|| WireError::MalformedJsonRpc("hello grants must be an object".into()))?;
-        let names = grants
-            .get("operations")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                WireError::MalformedJsonRpc("hello grants.operations must be an array".into())
-            })?;
-        let operations = names
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| WireError::MalformedJsonRpc("invalid hello operation".into()))
-            })
-            .collect::<Result<_, _>>()?;
+        let operations = grant_names(grants.get("operations"), "operations")?;
+        let namespaces = match grants.get("namespaces") {
+            Some(names) => grant_names(Some(names), "namespaces")?,
+            None => BTreeSet::new(),
+        };
         Ok(Self {
             version,
             role: Some(role),
             operations,
+            namespaces,
             raw: value,
         })
     }
+}
+
+fn grant_names(value: Option<&Value>, field: &str) -> Result<BTreeSet<String>, WireError> {
+    let names = value.and_then(Value::as_array).ok_or_else(|| {
+        WireError::MalformedJsonRpc(format!("hello grants.{field} must be an array"))
+    })?;
+    names
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    WireError::MalformedJsonRpc(format!("invalid name in grants.{field}"))
+                })
+        })
+        .collect()
 }
 
 /// Command parameter schema for `provider.describe`.
