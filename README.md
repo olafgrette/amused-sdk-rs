@@ -141,3 +141,7 @@ After cancellation, handle drop, or deadline expiry, the SDK gives the broker on
 ## SDK development
 
 From an SDK checkout, run `cargo test --locked` to check framing, callback dispatch, chat and file transfers. The sibling `amused/` checkout owns the wire specification and interoperability tests. Those tests build the peers in `examples/` and run them against the Python broker.
+
+## AI disclosure
+
+I built this project with Orca and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
