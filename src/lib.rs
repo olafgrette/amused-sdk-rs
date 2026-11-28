@@ -1,6 +1,10 @@
 //! Local Unix-socket JSON-RPC 2.0 + `SCM_RIGHTS` SDK for AMuseD clients and providers.
 //!
-//! Clients and providers share a duplex connection for callbacks, chat, and pipe transfers.
+//! Implement [`Provider`] to publish commands and handle invocations on Linux.
+//! [`Connection::connect_provider`] performs the handshake and starts dispatching
+//! callbacks. Each callback receives a [`Client`] for requests on the same connection.
+//! Await [`Connection::wait_closed`] to serve until disconnect, or use
+//! [`Connection::close`] to initiate shutdown.
 
 pub mod chat;
 pub mod client;

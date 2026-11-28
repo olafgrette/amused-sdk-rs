@@ -2,7 +2,13 @@
 name = "amused-sdk"
 version = "0.1.0"
 edition = "2021"
-description = "Rust local protocol client and provider SDK for AMuseD"
+rust-version = "1.85"
+description = "Rust SDK for AMuseD clients and command providers on Linux"
+documentation = "https://docs.rs/amused-sdk"
+repository = "https://github.com/olafgrette/amused-sdk-rs"
+license = "Apache-2.0"
+keywords = ["amused", "json-rpc", "unix-socket"]
+categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 getrandom = "0.4"

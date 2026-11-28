@@ -2,11 +2,80 @@
 
 Rust client and provider SDK for the AMuseD Linux daemon. Providers describe their commands and handle invocations over the daemon's Unix socket. A handler can call the broker on the same connection during an invocation.
 
-From this repository, run `cargo test --locked` to check JSON-RPC framing, callback dispatch, and pipe FD handoffs. The package and crate keep the names `amused-sdk` and `amused_sdk` respectively.
+## Build a provider
 
-The sibling `amused/` repository owns the wire specification and Python/Rust interoperability suite. That suite builds and runs this repository's `interop_provider` example against the Python broker.
+Use Linux with Rust and Cargo 1.85 or newer. Create a binary project.
 
-A provider's Unix UID needs a command namespace grant on the broker. `client.hello().namespaces` reports its grants at connection time. Implement `Provider::describe` with the complete current catalog. When it changes, call `client.commands_changed().await?` so the broker fetches it again. Query `client.status_get()` to see which commands Muse has acknowledged. During an invocation, return a JSON object for Muse within the supplied `timeout_ms`. The broker binds that call to your connection. A lost reply can leave the caller with an unknown outcome.
+```sh
+cargo new --bin my-provider
+cd my-provider
+```
+
+Add these entries under `[dependencies]` in the provider's `Cargo.toml`.
+
+```toml
+amused-sdk = "0.1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+To build against a local SDK checkout, place `amused-sdk-rs/` next to `my-provider/` and use `amused-sdk = { path = "../amused-sdk-rs" }` for the SDK entry.
+
+Replace `src/main.rs` with a provider that publishes one command.
+
+```rust
+use amused_sdk::{
+    BoxFuture, Client, CommandSpec, Connection, InvokeRequest, Provider, ProviderDescription,
+    RpcError,
+};
+use serde_json::{Value, json};
+
+const COMMAND: &str = "demo.ping";
+
+struct Demo;
+
+impl Provider for Demo {
+    fn describe(&self, _: Client) -> BoxFuture<'_, Result<ProviderDescription, RpcError>> {
+        Box::pin(async {
+            let ping = CommandSpec::new("Check whether the demo provider is responding.");
+            Ok(ProviderDescription {
+                commands: [(COMMAND.into(), ping)].into(),
+            })
+        })
+    }
+
+    fn invoke(&self, request: InvokeRequest, _: Client) -> BoxFuture<'_, Result<Value, RpcError>> {
+        Box::pin(async move {
+            if request.command != COMMAND {
+                return Err(RpcError::new(-32601, "unknown command"));
+            }
+            Ok(json!({"pong": true}))
+        })
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let socket = std::env::args_os()
+        .nth(1)
+        .ok_or("usage: my-provider SOCKET")?;
+    let connection = Connection::connect_provider(socket, Demo).await?;
+    connection.wait_closed().await?;
+    Ok(())
+}
+```
+
+Run `cargo build` to compile and generate the provider's `Cargo.lock`. Keep that lockfile and use `cargo build --locked` for subsequent builds. Building requires no running daemon.
+
+To serve `demo.ping`, have the AMuseD administrator grant the provider's Unix account the `demo` namespace in `/etc/amused/providers.json` and reload the daemon's grants. Run the provider under that account, passing the broker's socket path.
+
+```sh
+cargo run --locked -- /run/amused/control.sock
+```
+
+`connect_provider` completes the handshake and starts dispatching callbacks. Keep the `Connection` alive. The example awaits `wait_closed()` to serve until disconnect and report connection errors. To initiate shutdown yourself, consume the connection with `connection.close().await`.
+
+`client.hello().namespaces` reports the UID's namespace grants at connection time. Implement `Provider::describe` with the complete current catalog. When it changes, call `client.commands_changed().await?` so the broker fetches it again. Query `client.status_get()` to see which commands Muse has acknowledged. During an invocation, return a JSON object for Muse within the supplied `timeout_ms`. The broker binds that call to your connection. A lost reply can leave the caller with an unknown outcome.
 
 ## Side chats
 
@@ -66,3 +135,7 @@ The image receipt gives the original byte count and Muse's message acknowledgeme
 For direct pipe access, call `begin_transfer` with an absolute deadline, then `open` on the returned handle. Once an upload source reaches EOF, close the pipe writer and call `source_done(bytes)`. To cancel a download, keep the reader open through `cancel().await` and `ended().await`, then drop it. Closing the reader earlier can make the broker report a broken pipe. For an upload, close the writer, request cancellation, and wait for the terminal decision. The broker can confirm success if the remote write finished before cancellation. Dropping the handle schedules cleanup on its connection.
 
 After cancellation, handle drop, or deadline expiry, the SDK gives the broker one `ClientConfig::request_timeout` to deliver the missing decision. If that expires, the SDK closes the shared connection. This also interrupts other calls and subscriptions on it. A slow upstream acknowledgement can reach this limit. Allow time for that acknowledgement when choosing a transfer deadline and check an uncertain remote write before retrying.
+
+## SDK development
+
+From this repository, run `cargo test --locked` to check JSON-RPC framing, callback dispatch, and pipe FD handoffs. The sibling `amused/` repository owns the wire specification and Python/Rust interoperability suite. That suite builds and runs this repository's `interop_provider` example against the Python broker.
