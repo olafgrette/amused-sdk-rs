@@ -7,6 +7,8 @@ description = "Rust SDK for AMuseD clients and command providers on Linux"
 documentation = "https://docs.rs/amused-sdk"
 repository = "https://github.com/olafgrette/amused-sdk-rs"
 license = "Apache-2.0"
+# The example binaries are test peers for the daemon's interoperability suite.
+include = ["/src/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
 keywords = ["amused", "json-rpc", "unix-socket"]
 categories = ["api-bindings", "asynchronous"]
 
@@ -17,5 +19,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tempfile = "3"
-tokio = { version = "1.46", features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs"] }
+tokio = { version = "1.46", features = ["rt", "macros", "net", "sync", "time", "io-util"] }
 unicode-general-category = "1.1"
+
+[dev-dependencies]
+tokio = { version = "1.46", features = ["rt-multi-thread", "fs"] }

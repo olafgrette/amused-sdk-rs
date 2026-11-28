@@ -75,7 +75,7 @@ cargo run --locked -- /run/amused/control.sock
 
 `connect_provider` completes the handshake and starts dispatching callbacks. Keep the `Connection` alive. The example awaits `wait_closed()` to serve until disconnect and report connection errors. To initiate shutdown yourself, consume the connection with `connection.close().await`.
 
-`client.hello().namespaces` reports the UID's namespace grants at connection time. Implement `Provider::describe` with the complete current catalog. When it changes, call `client.commands_changed().await?` so the broker fetches it again. Query `client.status_get()` to see which commands Muse has acknowledged. During an invocation, return a JSON object for Muse within the supplied `timeout_ms`. The broker binds that call to your connection. A lost reply can leave the caller with an unknown outcome.
+The SDK sends `hello` automatically to negotiate the protocol version, role and grants. Read `client.hello().namespaces` for the UID's namespace grants at connection time. Implement `Provider::describe` with the complete current catalog. When it changes, call `client.commands_changed().await?` so the broker fetches it again. Query `client.status_get()` to see which commands Muse has acknowledged. During an invocation, return a JSON object for Muse within the supplied `timeout_ms`. The broker binds that call to your connection. A lost reply can leave the caller with an unknown outcome.
 
 ## Side chats
 
@@ -138,4 +138,4 @@ After cancellation, handle drop, or deadline expiry, the SDK gives the broker on
 
 ## SDK development
 
-From this repository, run `cargo test --locked` to check JSON-RPC framing, callback dispatch, and pipe FD handoffs. The sibling `amused/` repository owns the wire specification and Python/Rust interoperability suite. That suite builds and runs this repository's `interop_provider` example against the Python broker.
+From an SDK checkout, run `cargo test --locked` to check framing, callback dispatch, chat and file transfers. The sibling `amused/` checkout owns the wire specification and interoperability tests. Those tests build the peers in `examples/` and run them against the Python broker.

@@ -1274,7 +1274,7 @@ fn test_interop_provider_example_all_modes() {
             .unwrap()
         }
 
-        // 1. rpc mode (also verifies default mode when omitted)
+        // 1. RPC is the default mode.
         {
             let sock_path = dir.path().join("rpc.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
@@ -1303,7 +1303,7 @@ fn test_interop_provider_example_all_modes() {
                 assert_eq!(
                     desc.value["result"],
                     json!({"commands": {"test.echo": {
-                        "description": "Phase 2 interop echo command",
+                        "description": "Interoperability echo command",
                         "required": {"marker": {"type": "string", "description": "Nonempty marker echoed by test.echo"}},
                         "optional": {}
                     }}})
@@ -1344,7 +1344,7 @@ fn test_interop_provider_example_all_modes() {
 
             let status = run_example(
                 example_bin.clone(),
-                vec![sock_path.to_string_lossy().into_owned(), "rpc".to_owned()],
+                vec![sock_path.to_string_lossy().into_owned()],
             )
             .await;
             assert!(status.success(), "rpc mode failed: {status}");
@@ -1416,7 +1416,7 @@ fn test_interop_provider_example_all_modes() {
             broker.await.unwrap();
         }
 
-        // 3. malformed mode (extra FD -> must exit non-zero)
+        // 3. The same FD exchange must fail if byte 0 carries an extra FD.
         {
             let sock_path = dir.path().join("malformed.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
@@ -1450,17 +1450,10 @@ fn test_interop_provider_example_all_modes() {
 
             let status = run_example(
                 example_bin.clone(),
-                vec![
-                    sock_path.to_string_lossy().into_owned(),
-                    "malformed".to_owned(),
-                ],
+                vec![sock_path.to_string_lossy().into_owned(), "fds".to_owned()],
             )
             .await;
-            assert_eq!(
-                status.code(),
-                Some(1),
-                "malformed mode should fail with exit 1"
-            );
+            assert_eq!(status.code(), Some(1), "expected an FD protocol error");
             broker.await.unwrap();
         }
 

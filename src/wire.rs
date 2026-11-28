@@ -1,4 +1,4 @@
-//! Appendix D Unix-stream framing and `SCM_RIGHTS` descriptor handoff.
+//! AMuseD Unix-stream framing and `SCM_RIGHTS` descriptor handoff.
 //!
 //! Frame format: 4-byte unsigned big-endian payload length (`1..=1_048_576`)
 //! followed by that many bytes of UTF-8 JSON (a single JSON-RPC 2.0 object).
@@ -215,13 +215,13 @@ enum ChunkResult {
     Data { len: usize, fd: Option<OwnedFd> },
 }
 
-/// Receive one control frame according to Appendix D phases with the default
-/// partial-frame timeout (no idle timeout while waiting for byte 0).
+/// Receive one control frame with the default partial-frame timeout.
+/// Waiting for byte 0 has no idle timeout.
 pub async fn recv_frame(sock: &AsyncFd<UnixStream>) -> Result<Option<RawFrame>, WireError> {
     recv_frame_with_timeout(sock, Some(DEFAULT_PARTIAL_FRAME_TIMEOUT)).await
 }
 
-/// Receive one control frame according to Appendix D phases:
+/// Receive one control frame in four phases.
 ///
 /// 1. Byte 0 (`recvmsg(1, ..., MSG_CMSG_CLOEXEC)`), accepting 0 or 1 FD. This phase
 ///    never times out so idle providers can remain connected indefinitely.

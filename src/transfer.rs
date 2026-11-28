@@ -9,9 +9,9 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::{Client, Error, OpenedTransfer, PipeDirection, RpcError, WireError};
 
-/// Maximum integer byte count on the Appendix D wire.
+/// Maximum byte count accepted by the transfer protocol.
 pub(crate) const MAX_BYTE_COUNT: u64 = (1 << 53) - 1;
-/// P3 per-peer limit, including pending opens and abandoned transfers awaiting a reply.
+/// Per-peer transfer limit, including pending opens and abandoned transfers awaiting a reply.
 pub(crate) const MAX_TRANSFERS: usize = 4;
 
 /// Broker confirmation for an accepted, completed transfer.

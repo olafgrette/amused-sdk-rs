@@ -1,4 +1,4 @@
-//! Duplex Unix-socket client and provider connection for AMuseD Phase 2.
+//! Duplex Unix-socket connection for AMuseD clients and providers.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
@@ -622,7 +622,7 @@ impl Client {
         Ok(())
     }
 
-    /// Return whether an explicitly named P3 side chat exists.
+    /// Return whether the named side chat exists.
     pub async fn lookup_side_chat(&self, session: &str) -> Result<bool, ChatError> {
         self.lookup_side_chat_until(session, self.default_chat_deadline()?)
             .await
@@ -1780,8 +1780,8 @@ fn dispatch_incoming(
                             && chat::check_destination(&result, &session).is_ok()
                     }) {
                         if !notes.terminated {
-                            // P3 bounds active calls/streams on a peer. Fence a
-                            // nonconforming peer before its raw-ID set can grow.
+                            // Bound the IDs retained for raw chat subscriptions
+                            // even if the broker keeps accepting new streams.
                             if chat_routing.raw_ids.len() >= MAX_PENDING_CALLS {
                                 raw_notes.interrupt(state, 1);
                                 chat_routing.raw_ids.clear();

@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 wire types and AMuseD Phase 2 protocol messages.
+//! JSON-RPC 2.0 wire types and AMuseD protocol messages.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -428,17 +428,13 @@ impl TransferOpenResult {
     }
 }
 
-/// Parse an Appendix D prefixed request ID (`p<u64>` or `c<u64>`, positive, no leading zeroes).
+/// Parse a prefixed request ID (`p<u64>` or `c<u64>`, positive, no leading zeroes).
 pub fn parse_prefixed_id(id: &str, prefix: char) -> Option<u64> {
     let rest = id.strip_prefix(prefix)?;
     if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let num: u64 = rest.parse().ok()?;
-    if num == 0 {
-        return None;
-    }
-    Some(num)
+    rest.parse().ok()
 }
 
 /// Format an outgoing peer request ID (`p1`, `p2`, ...).

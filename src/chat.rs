@@ -1,4 +1,4 @@
-//! Typed P3 operations on explicitly named side chats.
+//! Typed operations on explicitly named side chats.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -59,8 +59,8 @@ impl ChatSendError {
             let data = rpc.data.as_ref();
             let kind = data.and_then(|v| v["kind"].as_str());
             let status = data.and_then(|v| v["status"].as_i64());
-            // P3 rejects invalid params, denied calls, a saturated peer, and
-            // an unregistered session before invoking Muse. Only an upstream
+            // The broker rejects invalid params, denied calls, a saturated peer,
+            // and an unregistered session before invoking Muse. Only an upstream
             // 4xx establishes refusal after dispatch to Muse.
             if matches!(rpc.code, -32601 | -32602 | -32003)
                 || (rpc.code == -32004 && kind == Some("unavailable"))

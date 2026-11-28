@@ -1,4 +1,4 @@
-//! Tracked turns over a socketpair, using the P3 broker envelopes and the
+//! Tracked turns over a socketpair, using the broker envelopes and the
 //! message rows, self-parent deltas and statuses from the pinned SDK.
 
 use std::os::unix::net::UnixStream;

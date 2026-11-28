@@ -1,4 +1,4 @@
-//! Phase 2 interoperability peer for AMuseD.
+//! Interoperability test peer for the AMuseD broker.
 //!
 //! Usage:
 //!   cargo run --example interop_provider -- SOCKET [mode]
@@ -7,13 +7,9 @@
 //!   rpc        (default) Connect as provider, answer `provider.describe` and
 //!              `provider.invoke` (issuing nested `status.get` on the same
 //!              connection), and exit 0 when the broker closes cleanly.
-//!   fds        Connect as provider, enqueue `transfer.open` p2 ("two") and
-//!              p3 ("three"), receive responses in any/reverse order while
-//!              skipping unrelated notifications, verify pipe payloads
-//!              byte-for-byte, close all FDs, and exit 0.
-//!   malformed  Same exchange as `fds`, exiting non-zero (1) when the peer
-//!              violates Appendix D FD framing (extra, missing, misplaced,
-//!              truncated, or wrong-type/direction FD) after closing all FDs.
+//!   fds        Open downloads p2 ("two") and p3 ("three") on one connection.
+//!              Accept replies in either order, verify both pipe payloads and
+//!              both `transfer.ended` notifications, then check for FD leaks.
 //!
 //! Exit codes:
 //!   0  Requested exchange succeeded cleanly.
@@ -34,7 +30,7 @@ use amused_sdk::{
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
-const DEFAULT_TRANSFER_TIMEOUT_SECS: u64 = 15;
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct InteropProvider;
 
@@ -42,7 +38,7 @@ impl Provider for InteropProvider {
     fn describe(&self, _client: Client) -> BoxFuture<'_, Result<ProviderDescription, RpcError>> {
         Box::pin(async move {
             let mut commands = BTreeMap::new();
-            let mut spec = CommandSpec::new("Phase 2 interop echo command");
+            let mut spec = CommandSpec::new("Interoperability echo command");
             spec.required.insert(
                 "marker".to_owned(),
                 ParamSpec::new("string", "Nonempty marker echoed by test.echo"),
@@ -90,7 +86,6 @@ impl Provider for InteropProvider {
 enum Mode {
     Rpc,
     Fds,
-    Malformed,
 }
 
 fn parse_args() -> Result<(PathBuf, Mode), String> {
@@ -103,11 +98,8 @@ fn parse_args() -> Result<(PathBuf, Mode), String> {
         Some(mode_os) => match mode_os.to_str() {
             Some("rpc") => Mode::Rpc,
             Some("fds") => Mode::Fds,
-            Some("malformed") => Mode::Malformed,
             _ => {
-                return Err(format!(
-                    "unknown mode {mode_os:?} (expected rpc, fds, or malformed)"
-                ));
+                return Err(format!("unknown mode {mode_os:?} (expected rpc or fds)"));
             }
         },
     };
@@ -115,15 +107,6 @@ fn parse_args() -> Result<(PathBuf, Mode), String> {
         return Err("too many arguments".to_owned());
     }
     Ok((PathBuf::from(socket_os), mode))
-}
-
-fn transfer_timeout() -> Duration {
-    env::var("AMUSED_INTEROP_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(DEFAULT_TRANSFER_TIMEOUT_SECS))
 }
 
 fn count_open_fds() -> Result<usize, String> {
@@ -201,8 +184,7 @@ async fn run_transfers(socket: PathBuf) -> Result<(), String> {
     };
     let client = conn.client();
 
-    let timeout = transfer_timeout();
-    let outcome: Result<(), String> = tokio::time::timeout(timeout, async {
+    let outcome: Result<(), String> = tokio::time::timeout(TRANSFER_TIMEOUT, async {
         let open2 = client
             .start_transfer_open(TransferOpenParams::vm_download("two", None))
             .await
@@ -266,7 +248,7 @@ async fn run_transfers(socket: PathBuf) -> Result<(), String> {
         Ok(())
     })
     .await
-    .map_err(|_| format!("transfer exchange timed out after {timeout:?}"))
+    .map_err(|_| format!("transfer exchange timed out after {TRANSFER_TIMEOUT:?}"))
     .and_then(|inner| inner);
 
     conn.close().await;
@@ -285,14 +267,14 @@ async fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("error: {msg}");
-            eprintln!("usage: interop_provider SOCKET [rpc|fds|malformed]");
+            eprintln!("usage: interop_provider SOCKET [rpc|fds]");
             return ExitCode::from(2);
         }
     };
 
     let result = match mode {
         Mode::Rpc => run_rpc(socket).await,
-        Mode::Fds | Mode::Malformed => run_transfers(socket).await,
+        Mode::Fds => run_transfers(socket).await,
     };
 
     match result {
