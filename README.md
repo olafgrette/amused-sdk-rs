@@ -144,4 +144,4 @@ From an SDK checkout, run `cargo test --locked` to check framing, callback dispa
 
 ## AI disclosure
 
-I built this project with Orca and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
+I built this project with [Orca](https://github.com/stablyai/orca) and used GPT, Claude, Mistral, Muse, and Gemini to help write, test, and review the code.
