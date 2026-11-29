@@ -6,6 +6,8 @@ Use a `Client` with operator access to [send a message and wait for Muse's reply
 
 ## Build a provider
 
+Designing a new integration? The [provider design guide](https://github.com/olafgrette/amused/blob/main/PROVIDER_DEV.md) covers command contracts, account grants, manual and systemd startup, and recovery after a lost reply.
+
 Use Linux with Rust and Cargo 1.85 or newer. Create a binary project.
 
 ```sh
