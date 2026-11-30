@@ -96,6 +96,20 @@ println!("{}", reply.text);
 
 On the main chat or an existing thread, the SDK waits for subscription readiness before sending. On a new thread, the send creates the thread. Muse can finish the first reply before the subscription opens. Keep the acknowledgement if the wait expires or a catalog reconnect interrupts delivery. The SDK sends the text once. The supplied timeout covers lookup through reply, including time spent waiting for space on the connection.
 
+To show the reply while it streams, read `turn.updates()` before awaiting the result. Each view lists the attributed assistant messages in first-seen order. A message keeps its ID while its text grows and when a full-text correction replaces it. `bound` is false when only event order on a shared chat attributes the message. The follower never waits for this reader. A slow reader skips intermediate views, and the last view carries `end`.
+
+```rust
+let mut updates = turn.updates();
+while let Some(view) = updates.changed().await {
+    for message in &view.messages {
+        render(&message.id, &message.text, message.state);
+    }
+    if let Some(end) = view.end {
+        println!("turn ended: {end:?}");
+    }
+}
+```
+
 An assistant can finish streaming text before Muse publishes the saved message. After task completion, the turn uses the saved text if it arrives during the three-second quiet period. An ordered stream close preserves a complete, correlated reply. A buffer overflow interrupts the turn because the client can no longer establish which events it missed.
 
 Each subscription buffers up to 64 events and charges their JSON values against a 2 MiB limit. On a busy shared chat, the turn also tracks which assistant message IDs belong to other users. If that history fills, each new reply must link to the acknowledged user message or to an assistant message already attributed to the turn.

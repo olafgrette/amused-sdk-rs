@@ -7,7 +7,7 @@ use std::time::Duration;
 use amused_sdk::wire::{recv_frame, send_frame};
 use amused_sdk::{
     ChatError, ChatSendError, ChatTurn, ChatTurnError, Client, ClientConfig, Connection, Error,
-    MediaDestination, Role,
+    MediaDestination, MessageState, ReplyUpdates, Role, TurnEnd, TurnView,
 };
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
@@ -325,9 +325,14 @@ async fn overflow_before_ack_invalidates_a_complete_looking_prefix() {
     peer.ack(&req).await;
     let turn = opening.await.unwrap().unwrap();
     assert_eq!(turn.ack.message_id, "U1");
+    let updates = turn.updates();
     assert!(matches!(
         turn.wait().await,
         Err(ChatTurnError::Chat(ChatError::SlowConsumer))
+    ));
+    assert!(matches!(
+        updates.current().end,
+        Some(TurnEnd::Interrupted(ChatError::SlowConsumer))
     ));
     peer.unsubscribed().await;
     peer.check_connection(&conn).await;
@@ -1436,5 +1441,206 @@ async fn main_turn_refuses_a_thread_acknowledgement_without_resending() {
         )))
     ));
     peer.main_unsubscribed().await;
+    peer.check_connection(&conn).await;
+}
+
+async fn until(updates: &mut ReplyUpdates, done: impl Fn(&TurnView) -> bool) -> TurnView {
+    timeout(GUARD, async {
+        loop {
+            let view = updates.changed().await.expect("view before the turn ended");
+            if done(&view) {
+                return view;
+            }
+        }
+    })
+    .await
+    .expect("view deadline")
+}
+
+#[tokio::test]
+async fn updates_show_a_paused_fragment_and_replace_it_in_place() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let mut updates = turn.updates();
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "delta.text_append",
+        2,
+        json!({"message_id":"A","parent_message_id":"A","text":"Hel"}),
+    )
+    .await;
+    // The producer pauses here; the fragment is already visible.
+    let view = until(&mut updates, |v| {
+        v.messages.first().is_some_and(|m| m.text == "Hel")
+    })
+    .await;
+    assert!(view.end.is_none());
+    let partial = view.messages[0].clone();
+    assert_eq!(partial.id, "A");
+    assert_eq!(partial.state, MessageState::Streaming);
+    // Only event order attributes the message so far.
+    assert!(!partial.bound);
+    peer.event(
+        "delta.text_append",
+        3,
+        json!({"message_id":"A","parent_message_id":"A","text":"lo"}),
+    )
+    .await;
+    peer.event("delta.message_done", 4, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "message.assistant",
+        2,
+        json!({"id":"A","parent_message_id":"U1","display_text":"Hello there."}),
+    )
+    .await;
+    peer.event(
+        "task.status",
+        5,
+        json!({"parent_message_id":"U1","status":"completed"}),
+    )
+    .await;
+    let view = until(&mut updates, |v| v.end.is_some()).await;
+    assert!(matches!(view.end, Some(TurnEnd::Completed)));
+    assert_eq!(view.messages.len(), 1);
+    let last = &view.messages[0];
+    assert_eq!(last.id, "A");
+    assert_eq!(last.text, "Hello there.");
+    assert_eq!(last.state, MessageState::Final);
+    assert!(last.bound);
+    assert!(last.rev > partial.rev);
+    assert!(updates.changed().await.is_none());
+    let reply = turn.wait().await.unwrap();
+    assert_eq!(reply.text, "Hello there.");
+    assert_eq!(reply.message_ids, ["A"]);
+    peer.unsubscribed().await;
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn fresh_turn_updates_are_bound_and_take_the_done_transcript() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(false).await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let mut updates = turn.updates();
+    peer.subscribe().await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "delta.text_append",
+        2,
+        json!({"message_id":"A","parent_message_id":"A","text":"Blue"}),
+    )
+    .await;
+    let view = until(&mut updates, |v| {
+        v.messages.first().is_some_and(|m| m.text == "Blue")
+    })
+    .await;
+    assert!(view.messages[0].bound);
+    // Live Muse sends the full text in the done event's transcript.
+    peer.event(
+        "delta.message_done",
+        3,
+        json!({"message_id":"A","transcript":{"messages":[
+            {"role":"assistant","id":"A","content":[{"type":"text","text":"Blue sky."}]}
+        ]}}),
+    )
+    .await;
+    let view = until(&mut updates, |v| v.end.is_some()).await;
+    assert!(matches!(view.end, Some(TurnEnd::Completed)));
+    assert_eq!(view.messages[0].text, "Blue sky.");
+    assert_eq!(view.messages[0].state, MessageState::Done);
+    assert_eq!(turn.wait().await.unwrap().text, "Blue sky.");
+    peer.unsubscribed().await;
+}
+
+#[tokio::test]
+async fn interrupted_view_keeps_partial_text_and_the_ack() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let mut updates = turn.updates();
+    peer.event("message.user", 1, json!({"id":"U1"})).await;
+    peer.event("delta.message_start", 1, json!({"message_id":"A"}))
+        .await;
+    peer.event(
+        "delta.text_append",
+        2,
+        json!({"message_id":"A","parent_message_id":"A","text":"part"}),
+    )
+    .await;
+    until(&mut updates, |v| !v.messages.is_empty()).await;
+    peer.note(
+        "chat.terminated",
+        json!({"reason":"error","error_kind":"HttpStreamError","status":502}),
+    )
+    .await;
+    let view = until(&mut updates, |v| v.end.is_some()).await;
+    assert!(matches!(
+        view.end,
+        Some(TurnEnd::Interrupted(ChatError::Terminated { ref reason, .. })) if reason == "error"
+    ));
+    assert_eq!(view.messages[0].text, "part");
+    assert_eq!(turn.ack.message_id, "U1");
+    assert!(matches!(
+        turn.wait().await,
+        Err(ChatTurnError::Chat(ChatError::Terminated { .. }))
+    ));
+    peer.check_connection(&conn).await;
+}
+
+#[tokio::test]
+async fn timed_out_views_flag_a_possible_first_send_gap_only_on_fresh_chats() {
+    for exists in [false, true] {
+        let (peer, conn) = Peer::connect().await;
+        let opening = start(&conn, Duration::from_millis(300));
+        peer.lookup(exists).await;
+        if exists {
+            peer.subscribe().await;
+        }
+        let req = peer.send_request().await;
+        peer.ack(&req).await;
+        let turn = opening.await.unwrap().unwrap();
+        let mut updates = turn.updates();
+        if !exists {
+            peer.subscribe().await;
+        }
+        let view = until(&mut updates, |v| v.end.is_some()).await;
+        assert!(
+            matches!(view.end, Some(TurnEnd::TimedOut { gap_possible }) if gap_possible != exists)
+        );
+        assert!(matches!(turn.wait().await, Err(ChatTurnError::Timeout)));
+        peer.unsubscribed().await;
+        peer.check_connection(&conn).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_turn_closes_its_updates() {
+    let (peer, conn) = Peer::connect().await;
+    let opening = start(&conn, GUARD);
+    peer.lookup(true).await;
+    peer.subscribe().await;
+    let req = peer.send_request().await;
+    peer.ack(&req).await;
+    let turn = opening.await.unwrap().unwrap();
+    let mut updates = turn.updates();
+    drop(turn);
+    assert!(timeout(GUARD, updates.changed()).await.unwrap().is_none());
+    peer.unsubscribed().await;
     peer.check_connection(&conn).await;
 }

@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
 use crate::chat::{self, ChatAck, ChatError, ChatSendError, ChatSubscription};
-use crate::{Client, MediaDestination};
+use crate::{Client, Error, MediaDestination};
 
 // Match the pinned MuseTurn's quiet interval and resource limits.
 const REPLY_QUIET: Duration = Duration::from_secs(3);
@@ -50,6 +51,74 @@ pub struct ChatReply {
     pub message_ids: Vec<String>,
 }
 
+/// Where one attributed assistant message stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageState {
+    /// Live text is still arriving.
+    Streaming,
+    /// The live stream ended. A saved row can still replace the text.
+    Done,
+    /// A display-ready saved row replaced the text.
+    Final,
+}
+
+/// Snapshot of one assistant message attributed to the turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyMessage {
+    pub id: String,
+    /// Starts at 1 and increases by one with each change to this message.
+    pub rev: u64,
+    /// Full current text. A full-text replacement keeps the message ID.
+    pub text: String,
+    pub state: MessageState,
+    /// True on a side chat the turn created, or when a parent link reaches
+    /// the acknowledged user message. False when only event order on a
+    /// shared chat attributes the message to this turn.
+    pub bound: bool,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone)]
+pub enum TurnEnd {
+    /// The reply is complete. [`ChatTurn::wait`] returns its text.
+    Completed,
+    /// The subscription ended or failed before the reply was complete.
+    Interrupted(ChatError),
+    /// The deadline expired. On a side chat the turn created, the reply may
+    /// have finished before the subscription opened.
+    TimedOut { gap_possible: bool },
+    /// A protocol, attribution or limit error ended the turn.
+    Failed(String),
+}
+
+/// The turn's attributed messages in first-seen order and, once it has
+/// ended, its result.
+#[derive(Debug, Clone, Default)]
+pub struct TurnView {
+    pub messages: Vec<ReplyMessage>,
+    pub end: Option<TurnEnd>,
+}
+
+/// Latest-value view of a turn. The follower never waits for a reader, so a
+/// slow reader skips intermediate views. The last view carries the result.
+#[derive(Debug, Clone)]
+pub struct ReplyUpdates(watch::Receiver<TurnView>);
+
+impl ReplyUpdates {
+    /// The latest view, without waiting.
+    pub fn current(&self) -> TurnView {
+        self.0.borrow().clone()
+    }
+
+    /// Wait for a view this receiver has not returned yet. The view with
+    /// `end` set is the last one; a later call returns `None` once the
+    /// follower has stopped, or at once if the turn was dropped first.
+    pub async fn changed(&mut self) -> Option<TurnView> {
+        self.0.changed().await.ok()?;
+        Some(self.0.borrow_and_update().clone())
+    }
+}
+
 /// Accepted send with an independently observable reply. Dropping the handle
 /// or cancelling its `wait` future stops the follower and releases its subscription.
 #[must_use = "dropping the turn stops following its reply"]
@@ -57,9 +126,16 @@ pub struct ChatReply {
 pub struct ChatTurn {
     pub ack: ChatAck,
     follower: JoinHandle<Result<ChatReply, ChatTurnError>>,
+    updates: watch::Receiver<TurnView>,
 }
 
 impl ChatTurn {
+    /// Follow the attributed messages as they change. Every view follows the
+    /// acknowledgement in `ack`.
+    pub fn updates(&self) -> ReplyUpdates {
+        ReplyUpdates(self.updates.clone())
+    }
+
     /// Await the reply under the original send deadline. After the task ends,
     /// a persisted final row takes precedence over completed streaming text.
     /// In its absence the follower waits for three seconds of quiet.
@@ -133,17 +209,27 @@ impl Client {
         let ack = self
             .send_chat_text_until(key, text, deadline, subscription.as_ref())
             .await?;
-        let mut state = TurnState::new(&ack, !exists);
+        let (updates_tx, updates) = watch::channel(TurnView::default());
+        let mut state = TurnState::new(&ack, !exists, updates_tx);
         let client = self.clone();
         let key = key.to_owned();
         let follower = tokio::spawn(async move {
-            let mut subscription = match subscription {
-                Some(ready) => ready,
-                None => client.subscribe_chat_until(&key, deadline).await?,
+            let subscription = match subscription {
+                Some(ready) => Ok(ready),
+                None => client.subscribe_chat_until(&key, deadline).await,
             };
-            state.follow(&mut subscription, deadline).await
+            let result = match subscription {
+                Ok(mut subscription) => state.follow(&mut subscription, deadline).await,
+                Err(error) => Err(error.into()),
+            };
+            state.end(&result);
+            result
         });
-        Ok(ChatTurn { ack, follower })
+        Ok(ChatTurn {
+            ack,
+            follower,
+            updates,
+        })
     }
 }
 
@@ -152,6 +238,8 @@ struct Message {
     text: String,
     done: bool,
     persisted: bool,
+    rev: u64,
+    bound: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -175,10 +263,11 @@ struct TurnState {
     busy: bool,
     finished: bool,
     last_activity: Instant,
+    updates: watch::Sender<TurnView>,
 }
 
 impl TurnState {
-    fn new(ack: &ChatAck, fresh: bool) -> Self {
+    fn new(ack: &ChatAck, fresh: bool, updates: watch::Sender<TurnView>) -> Self {
         Self {
             session_id: ack.session_id.clone(),
             user_id: ack.message_id.clone(),
@@ -194,7 +283,52 @@ impl TurnState {
             busy: false,
             finished: false,
             last_activity: Instant::now(),
+            updates,
         }
+    }
+
+    /// Copy changed messages into the published view. Messages are never
+    /// removed, so each keeps its position. A message whose first event
+    /// failed a limit check has revision 0 and is never published.
+    fn publish(&self) {
+        let messages = &self.messages;
+        self.updates.send_if_modified(|view| {
+            let mut modified = false;
+            let published = messages.iter().take_while(|m| m.rev > 0);
+            for (i, message) in published.enumerate() {
+                match view.messages.get_mut(i) {
+                    Some(seen) if seen.rev == message.rev => {}
+                    Some(seen) => {
+                        *seen = message.snapshot();
+                        modified = true;
+                    }
+                    None => {
+                        view.messages.push(message.snapshot());
+                        modified = true;
+                    }
+                }
+            }
+            modified
+        });
+    }
+
+    /// Publish the last messages and the result in one final view.
+    fn end(&self, result: &Result<ChatReply, ChatTurnError>) {
+        self.publish();
+        let end = match result {
+            Ok(_) => TurnEnd::Completed,
+            Err(
+                ChatTurnError::Timeout | ChatTurnError::Chat(ChatError::Client(Error::Timeout)),
+            ) => TurnEnd::TimedOut {
+                gap_possible: self.fresh,
+            },
+            Err(error @ ChatTurnError::Chat(ChatError::InvalidResponse(_))) => {
+                TurnEnd::Failed(error.to_string())
+            }
+            Err(ChatTurnError::Chat(error)) => TurnEnd::Interrupted(error.clone()),
+            Err(error) => TurnEnd::Failed(error.to_string()),
+        };
+        self.updates.send_modify(|view| view.end = Some(end));
     }
 
     async fn follow(
@@ -223,6 +357,8 @@ impl TurnState {
             if remaining > 0 {
                 continue;
             }
+            // Publish once per drained burst, before completion or a wait.
+            self.publish();
             let mut wake = deadline;
             if !self.busy
                 && self.running_tasks.is_empty()
@@ -241,7 +377,7 @@ impl TurnState {
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    let message_ids = self.messages.drain(..).map(|m| m.id).collect();
+                    let message_ids = self.messages.iter().map(|m| m.id.clone()).collect();
                     return Ok(ChatReply { text, message_ids });
                 }
                 wake = deadline.min(quiet_at);
@@ -310,6 +446,8 @@ impl TurnState {
         let linked =
             parent.is_some_and(|p| self.is_user(p) || self.messages.iter().any(|m| m.id == p));
         let index = self.messages.iter().position(|m| Some(m.id.as_str()) == id);
+        let proven = parent
+            .is_some_and(|p| self.is_user(p) || self.messages.iter().any(|m| m.id == p && m.bound));
         let anchored = self.after_user && (!self.require_parent || id.is_none());
         let routed = anchored || linked || index.is_some();
         match name {
@@ -369,11 +507,20 @@ impl TurnState {
                             text: String::new(),
                             done: false,
                             persisted: false,
+                            rev: 0,
+                            bound: self.fresh,
                         });
                         self.messages.last_mut().unwrap()
                     }
                 };
-                message.update(name, payload)?;
+                let mut changed = message.rev == 0;
+                if proven && !message.bound {
+                    message.bound = true;
+                    changed = true;
+                }
+                if message.update(name, payload)? || changed {
+                    message.rev += 1;
+                }
                 self.last_activity = Instant::now();
             }
             _ => (),
@@ -447,7 +594,30 @@ fn remember(ids: &mut HashSet<String>, id: &str, kind: &'static str) -> Result<(
 }
 
 impl Message {
-    fn update(&mut self, name: &str, payload: &Value) -> Result<(), ChatTurnError> {
+    fn state(&self) -> MessageState {
+        if self.persisted {
+            MessageState::Final
+        } else if self.done {
+            MessageState::Done
+        } else {
+            MessageState::Streaming
+        }
+    }
+
+    fn snapshot(&self) -> ReplyMessage {
+        ReplyMessage {
+            id: self.id.clone(),
+            rev: self.rev,
+            text: self.text.clone(),
+            state: self.state(),
+            bound: self.bound,
+        }
+    }
+
+    /// Apply one message event and report whether its text or state changed.
+    fn update(&mut self, name: &str, payload: &Value) -> Result<bool, ChatTurnError> {
+        let before = (self.text.len(), self.done, self.persisted);
+        let mut replaced = false;
         match name {
             "delta.text_append" if !self.done => {
                 if let Some(delta) = payload["text"].as_str() {
@@ -460,32 +630,37 @@ impl Message {
                 // Once persisted, only another ready row can supersede it.
                 // Keep finished delta text while an interim row is being written.
                 if !ready_row && (self.persisted || (self.done && name == "message.assistant")) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let transcript = &payload["transcript"];
                 let replacement = if let Some(text) = payload["display_text"]
                     .as_str()
                     .or_else(|| transcript.as_str())
                 {
-                    self.text.clear();
-                    append_text(&mut self.text, text)?;
-                    true
+                    let mut next = String::new();
+                    append_text(&mut next, text)?;
+                    Some(next)
                 } else if let Some(text) = transcript_text(transcript, &self.id)? {
-                    self.text = text;
-                    true
+                    Some(text)
                 } else if let Some(text) = payload["content"].as_str() {
-                    self.text.clear();
-                    append_text(&mut self.text, text)?;
-                    true
+                    let mut next = String::new();
+                    append_text(&mut next, text)?;
+                    Some(next)
                 } else {
-                    false
+                    None
                 };
+                if let Some(next) = &replacement {
+                    replaced = *next != self.text;
+                }
+                if let Some(next) = replacement.as_ref().filter(|_| replaced) {
+                    self.text.clone_from(next);
+                }
                 self.done |= name == "delta.message_done" || ready_row;
-                self.persisted |= ready_row && replacement;
+                self.persisted |= ready_row && replacement.is_some();
             }
             _ => {}
         }
-        Ok(())
+        Ok(replaced || before != (self.text.len(), self.done, self.persisted))
     }
 }
 
