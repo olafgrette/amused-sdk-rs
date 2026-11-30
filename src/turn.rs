@@ -1,4 +1,4 @@
-//! Follow a single acknowledged send on a Muse side chat.
+//! Follow a single acknowledged send on a Muse side chat or the main chat.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -7,8 +7,8 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant};
 
-use crate::chat::{ChatAck, ChatError, ChatSendError, ChatSubscription};
-use crate::Client;
+use crate::chat::{self, ChatAck, ChatError, ChatSendError, ChatSubscription};
+use crate::{Client, MediaDestination};
 
 // Match the pinned MuseTurn's quiet interval and resource limits.
 const REPLY_QUIET: Duration = Duration::from_secs(3);
@@ -77,53 +77,69 @@ impl Drop for ChatTurn {
 }
 
 impl Client {
-    /// Send once and return as soon as Muse acknowledges the side chat.
-    ///
-    /// On an existing thread the ready subscription queues early events until
-    /// the acknowledgement identifies the user message. A fresh thread begins
-    /// with the send. Its first reply can arrive before the subscription opens.
-    /// The deadline covers lookup, readiness, acknowledgement, and reply.
-    /// If excluded assistant IDs exceed the history limit (256 IDs, 512 bytes
-    /// per ID), a new reply must name the user message or an existing reply.
-    /// Cancelling while the send is in flight can leave its outcome unknown.
-    /// The SDK never resubmits the message.
+    /// Start a turn on a side chat. See [`Client::start_chat_turn`].
     pub async fn send_chat_turn(
         &self,
         session_id: &str,
         text: &str,
         timeout: Duration,
     ) -> Result<ChatTurn, ChatTurnError> {
+        self.start_chat_turn(
+            &MediaDestination::SideChat(session_id.to_owned()),
+            text,
+            timeout,
+        )
+        .await
+    }
+
+    /// Send once and return as soon as Muse acknowledges the destination.
+    ///
+    /// On the main chat or an existing side chat, the ready subscription queues
+    /// early events until the acknowledgement identifies the user message.
+    /// A fresh side chat begins with the send. Its first reply can arrive
+    /// before the subscription opens. On a shared chat, events of other
+    /// sessions are dropped once the acknowledgement names this turn's session.
+    /// The deadline covers lookup, readiness, acknowledgement, and reply.
+    /// If excluded assistant IDs exceed the history limit (256 IDs, 512 bytes
+    /// per ID), a new reply must name the user message or an existing reply.
+    /// Cancelling while the send is in flight can leave its outcome unknown.
+    /// The SDK never resubmits the message.
+    pub async fn start_chat_turn(
+        &self,
+        to: &MediaDestination,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<ChatTurn, ChatTurnError> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ChatTurnError::InvalidTimeout)?;
-        self.check_chat_turn(session_id, text)
+        let key = self
+            .check_chat_turn(to, text)
             .map_err(|error| match error {
                 ChatError::Client(usage @ crate::Error::Usage(_)) => {
                     ChatTurnError::Send(ChatSendError::NotSent(usage))
                 }
                 other => ChatTurnError::Chat(other),
             })?;
-        let exists = self.lookup_side_chat_until(session_id, deadline).await?;
+        // The main chat always exists.
+        let exists = key == chat::MAIN || self.lookup_side_chat_until(key, deadline).await?;
         let subscription = if exists {
-            let ready = self.subscribe_chat_until(session_id, deadline).await?;
+            let ready = self.subscribe_chat_until(key, deadline).await?;
             ready.check_open()?;
             Some(ready)
         } else {
             None
         };
         let ack = self
-            .send_chat_text_until(session_id, text, deadline, subscription.as_ref())
+            .send_chat_text_until(key, text, deadline, subscription.as_ref())
             .await?;
         let mut state = TurnState::new(&ack, !exists);
         let client = self.clone();
+        let key = key.to_owned();
         let follower = tokio::spawn(async move {
             let mut subscription = match subscription {
                 Some(ready) => ready,
-                None => {
-                    client
-                        .subscribe_chat_until(&state.session_id, deadline)
-                        .await?
-                }
+                None => client.subscribe_chat_until(&key, deadline).await?,
             };
             state.follow(&mut subscription, deadline).await
         });

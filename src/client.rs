@@ -611,13 +611,22 @@ impl Client {
         Ok(())
     }
 
-    pub(crate) fn check_chat_turn(&self, session: &str, text: &str) -> Result<(), ChatError> {
-        chat::check_session(session)?;
+    /// Check a turn before any request and return its destination key.
+    /// Only a side chat needs `chat.lookup`.
+    pub(crate) fn check_chat_turn<'a>(
+        &self,
+        to: &'a MediaDestination,
+        text: &str,
+    ) -> Result<&'a str, ChatError> {
+        let key = chat::destination_key(to)?;
         self.check_chat_send(text)?;
-        for operation in ["chat.lookup", "chat.subscribe", "chat.unsubscribe"] {
+        if key != chat::MAIN {
+            self.state.check_granted("chat.lookup")?;
+        }
+        for operation in ["chat.subscribe", "chat.unsubscribe"] {
             self.state.check_granted(operation)?;
         }
-        Ok(())
+        Ok(key)
     }
 
     /// Return whether the named side chat exists.
