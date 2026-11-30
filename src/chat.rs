@@ -1,21 +1,22 @@
-//! Typed operations on explicitly named side chats.
+//! Typed operations on an explicitly named side chat or the main chat.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use thiserror::Error as ThisError;
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::{Client, Error, Notification, RpcError};
+use crate::{Client, Error, MediaDestination, Notification, RpcError};
 
 // The pinned MuseTurn can receive 64 events while its send awaits an ACK.
 pub(crate) const EVENT_CAPACITY: usize = 64;
 pub(crate) const BUFFER_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SUBSCRIPTIONS: usize = 32;
 
-/// Checked acknowledgement from the broker's side-chat send operation.
+/// Checked acknowledgement from the broker's send operation. For the main
+/// chat, `session_id` is the main chat's own session ID from Muse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatAck {
     pub message_id: String,
@@ -83,8 +84,46 @@ pub(crate) fn check_session(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn check_destination(result: &Value, session: &str) -> Result<(), ChatError> {
-    if result["session_id"] == session && result["main"] == false {
+/// Destination key for routing and validation: the side-chat ID, or an empty
+/// string for the main chat. `check_session` rejects an empty ID, so a side
+/// chat can never take the main chat's key.
+pub(crate) const MAIN: &str = "";
+
+pub(crate) fn destination_key(to: &MediaDestination) -> Result<&str, Error> {
+    match to {
+        MediaDestination::Main => Ok(MAIN),
+        MediaDestination::SideChat(id) => check_session(id).map(|()| id.as_str()),
+    }
+}
+
+pub(crate) fn destination_params(key: &str) -> Value {
+    if key == MAIN {
+        json!({"main": true})
+    } else {
+        json!({"session_id": key})
+    }
+}
+
+/// The destination a broker reply or chat notification names.
+pub(crate) fn named_destination(value: &Value) -> Option<&str> {
+    match (&value["main"], &value["session_id"]) {
+        (Value::Bool(true), Value::Null) => Some(MAIN),
+        (Value::Bool(false), Value::String(id)) if !id.is_empty() => Some(id),
+        _ => None,
+    }
+}
+
+/// The destination a raw `chat.subscribe` request names, as the reader keys it.
+pub(crate) fn requested_destination(params: &Value) -> Option<&str> {
+    match (&params["session_id"], &params["main"]) {
+        (Value::String(id), _) if !id.is_empty() => Some(id),
+        (Value::Null, Value::Bool(true)) => Some(MAIN),
+        _ => None,
+    }
+}
+
+pub(crate) fn check_destination(result: &Value, key: &str) -> Result<(), ChatError> {
+    if named_destination(result) == Some(key) {
         Ok(())
     } else {
         Err(ChatError::InvalidResponse("unexpected chat destination"))
@@ -92,18 +131,26 @@ pub(crate) fn check_destination(result: &Value, session: &str) -> Result<(), Cha
 }
 
 impl ChatAck {
-    pub(crate) fn parse(value: Value, session: &str) -> Result<Self, ChatError> {
+    pub(crate) fn parse(value: Value, key: &str) -> Result<Self, ChatError> {
         let message_id = value["message_id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or(ChatError::InvalidResponse(
                 "missing acknowledgement message ID",
             ))?;
-        if value["session_id"] != session || value["is_thread"] != true {
-            return Err(ChatError::InvalidResponse(
-                "acknowledgement is for another destination",
-            ));
-        }
+        let other = ChatError::InvalidResponse("acknowledgement is for another destination");
+        // A side chat must be acknowledged as that thread. The main chat is
+        // not a thread, and its session ID later scopes the turn's events.
+        let session = if key == MAIN {
+            match value["session_id"].as_str().filter(|s| !s.is_empty()) {
+                Some(id) if value["is_thread"] == false => id,
+                _ => return Err(other),
+            }
+        } else if value["session_id"] == key && value["is_thread"] == true {
+            key
+        } else {
+            return Err(other);
+        };
         let reply_to_message_id = value["reply_to_message_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -198,11 +245,14 @@ pub(crate) struct OpenedChat {
     pub ready: oneshot::Receiver<Result<(), ChatError>>,
 }
 
+// Main-chat events name the main chat's session, which is unknown until a
+// send is acknowledged. A turn on the main chat filters them after the ACK.
 fn foreign_event(event: &Value, session: &str) -> bool {
-    [&event["payload"]["session_id"], &event["session_id"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .any(|id| !id.is_empty() && id != session)
+    session != MAIN
+        && [&event["payload"]["session_id"], &event["session_id"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .any(|id| !id.is_empty() && id != session)
 }
 
 // Charge strings and container entries, including non-text fields. The wire

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use amused_sdk::wire::{recv_frame, send_frame};
 use amused_sdk::{
-    ChatError, ChatSendError, ChatSubscription, Client, ClientConfig, Connection, Error, Role,
+    ChatError, ChatSendError, ChatSubscription, Client, ClientConfig, Connection, Error,
+    MediaDestination, Role,
 };
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
@@ -843,4 +844,176 @@ async fn slow_reader_leaves_another_stream_raw_notifications_and_rpc_usable() {
     a.unsubscribe().await.unwrap();
     let (result, ()) = tokio::join!(b.unsubscribe(), peer.unsubscribe("b", "S"));
     result.unwrap();
+}
+
+async fn main_note(peer: &Peer, method: &str, id: &str, extra: Value) {
+    let mut params = json!({"subscription_id":id,"session_id":null,"main":true});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    peer.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+        .await;
+}
+
+fn subscribe_main(client: &Client) -> JoinHandle<Result<ChatSubscription, ChatError>> {
+    let client = client.clone();
+    tokio::spawn(async move { client.subscribe_chat_to(&MediaDestination::Main).await })
+}
+
+#[tokio::test]
+async fn main_chat_send_requires_a_main_acknowledgement() {
+    let (peer, conn) = Peer::connect(OPS, Default::default()).await;
+    let client = conn.client();
+    let invalid = MediaDestination::SideChat("not a session".into());
+    assert!(matches!(
+        client.send_chat_text_to(&invalid, "hi").await,
+        Err(ChatSendError::NotSent(Error::Usage(_)))
+    ));
+    // The empty ID is the main chat's internal key; it must not reach the broker.
+    let empty = MediaDestination::SideChat(String::new());
+    assert!(matches!(
+        client.subscribe_chat_to(&empty).await,
+        Err(ChatError::Client(Error::Usage(_)))
+    ));
+    assert!(matches!(
+        client.subscribe_chat("").await,
+        Err(ChatError::Client(Error::Usage(_)))
+    ));
+    for (result, valid) in [
+        (
+            json!({"message_id":"U","session_id":"MAIN-1","reply_to_message_id":"U","is_thread":false}),
+            true,
+        ),
+        (json!({"message_id":"U","session_id":"MAIN-1"}), false),
+        (
+            json!({"message_id":"U","session_id":"MAIN-1","is_thread":true}),
+            false,
+        ),
+        (json!({"message_id":"U","is_thread":false}), false),
+        (
+            json!({"message_id":"U","session_id":"","is_thread":false}),
+            false,
+        ),
+    ] {
+        let to = MediaDestination::Main;
+        let (ack, ()) = tokio::join!(client.send_chat_text_to(&to, "hé"), async {
+            let req = peer.request("chat.send_text").await;
+            assert_eq!(req["params"], json!({"main":true,"text":"hé"}));
+            peer.reply(&req, result).await;
+        });
+        if valid {
+            let ack = ack.unwrap();
+            assert_eq!(
+                (ack.message_id.as_str(), ack.session_id.as_str()),
+                ("U", "MAIN-1")
+            );
+        } else {
+            assert!(matches!(
+                ack,
+                Err(ChatSendError::OutcomeUnknown(ChatError::InvalidResponse(_)))
+            ));
+        }
+    }
+    peer.status(&client).await;
+}
+
+#[tokio::test]
+async fn main_chat_subscription_delivers_main_events_and_releases_main() {
+    let (peer, conn) = Peer::connect(OPS, Default::default()).await;
+    let client = conn.client();
+    let open = subscribe_main(&client);
+    let req = peer.request("chat.subscribe").await;
+    assert_eq!(req["params"], json!({"main":true}));
+    // Readiness and an event naming the main chat's session can precede the reply.
+    main_note(&peer, "chat.ready", "m", json!({})).await;
+    let first = json!({"n":0,"session_id":"MAIN-1","payload":{"session_id":"MAIN-1"}});
+    main_note(&peer, "chat.event", "m", json!({ "event": first })).await;
+    peer.reply(
+        &req,
+        json!({"subscription_id":"m","session_id":null,"main":true}),
+    )
+    .await;
+    let mut sub = timeout(LIMIT, open).await.unwrap().unwrap().unwrap();
+    // A notice naming a side chat under the main stream's ID is not delivered.
+    peer.event("m", "S", 1).await;
+    main_note(&peer, "chat.event", "m", json!({"event":{"n":2}})).await;
+    assert_eq!(sub.next_event().await.unwrap(), first);
+    assert_eq!(sub.next_event().await.unwrap(), json!({"n":2}));
+    let (released, ()) = tokio::join!(sub.unsubscribe(), async {
+        let req = peer.request("chat.unsubscribe").await;
+        assert_eq!(req["params"], json!({"subscription_id":"m"}));
+        peer.reply(
+            &req,
+            json!({"subscription_id":"m","session_id":null,"main":true,"unsubscribed":true}),
+        )
+        .await;
+    });
+    released.unwrap();
+
+    let open = subscribe_main(&client);
+    let req = peer.request("chat.subscribe").await;
+    peer.reply(
+        &req,
+        json!({"subscription_id":"x","session_id":"S","main":false}),
+    )
+    .await;
+    assert!(matches!(
+        timeout(LIMIT, open).await.unwrap().unwrap(),
+        Err(ChatError::InvalidResponse(_))
+    ));
+    let req = peer.request("chat.unsubscribe").await;
+    assert_eq!(req["params"], json!({"subscription_id":"x"}));
+    peer.reply(
+        &req,
+        json!({"subscription_id":"x","session_id":null,"main":true,"unsubscribed":true}),
+    )
+    .await;
+    peer.status(&client).await;
+}
+
+#[tokio::test]
+async fn raw_and_typed_main_opens_deliver_only_owned_notices() {
+    let (raw, mut rx) = mpsc::channel(3);
+    let (peer, conn) = Peer::connect(
+        OPS,
+        ClientConfig {
+            notification_tx: Some(raw),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = conn.client();
+    let typed = subscribe_main(&client);
+    let req_t = peer.request("chat.subscribe").await;
+    let raw_open = tokio::spawn({
+        let client = client.clone();
+        async move { client.call("chat.subscribe", json!({"main":true})).await }
+    });
+    let req_r = peer.request("chat.subscribe").await;
+    for id in ["t", "r"] {
+        main_note(&peer, "chat.ready", id, json!({})).await;
+        main_note(&peer, "chat.event", id, json!({"event":{"n":0}})).await;
+    }
+    peer.reply(
+        &req_r,
+        json!({"subscription_id":"r","session_id":null,"main":true}),
+    )
+    .await;
+    raw_open.await.unwrap().unwrap();
+    main_note(&peer, "chat.event", "r", json!({"event":{"n":1}})).await;
+    for method in ["chat.ready", "chat.event", "chat.event"] {
+        let n = rx.recv().await.unwrap();
+        assert_eq!(n.method, method);
+        assert_eq!(n.params["subscription_id"], "r");
+    }
+    peer.reply(
+        &req_t,
+        json!({"subscription_id":"t","session_id":null,"main":true}),
+    )
+    .await;
+    assert_eq!(
+        typed.await.unwrap().unwrap().next_event().await.unwrap(),
+        json!({"n":0})
+    );
 }

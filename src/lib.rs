@@ -28,5 +28,7 @@ pub use rpc::{
     ParamSpec, ProviderDescription, Role, TransferOpenParams, TransferOpenResult, PROTOCOL_VERSION,
 };
 pub use transfer::{ManagedTransfer, TransferError, TransferReceipt};
-pub use turn::{ChatReply, ChatTurn, ChatTurnError};
+pub use turn::{
+    ChatReply, ChatTurn, ChatTurnError, MessageState, ReplyMessage, ReplyUpdates, TurnEnd, TurnView,
+};
 pub use wire::{PipeDirection, RawFrame, MAX_FRAME_LEN};

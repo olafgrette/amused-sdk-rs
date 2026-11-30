@@ -2,7 +2,7 @@
 
 `amused-sdk` connects your Rust program to Muse through the AMuseD daemon on the same Linux machine. The daemon holds the pairing credentials. Your program connects over a Unix socket and uses the permissions granted to its Linux account. [Set up the AMuseD host](https://github.com/olafgrette/amused#install-on-a-pairing-host).
 
-Use a `Client` with operator access to [send a message and wait for Muse's reply](#side-chats) or [exchange files with the Muse VM](#vm-files-and-chat-media). To let Muse call your code, implement `Provider` and ask the host administrator to grant your account a command namespace. The quickstart below publishes `demo.ping`. When Muse calls it, your program returns `{"pong": true}`.
+Use a `Client` with operator access to [send a message and wait for Muse's reply](#chat-turns) or [exchange files with the Muse VM](#vm-files-and-chat-media). To let Muse call your code, implement `Provider` and ask the host administrator to grant your account a command namespace. The quickstart below publishes `demo.ping`. When Muse calls it, your program returns `{"pong": true}`.
 
 ## Build a provider
 
@@ -81,9 +81,9 @@ cargo run --locked -- /run/amused/control.sock
 
 The SDK sends `hello` automatically to negotiate the protocol version, role and grants. Read `client.hello().namespaces` for the UID's namespace grants at connection time. Implement `Provider::describe` with the complete current catalog. When it changes, call `client.commands_changed().await?` so the broker fetches it again. Query `client.status_get()` to see which commands Muse has acknowledged. During an invocation, return a JSON object for Muse within the supplied `timeout_ms`. The broker binds that call to your connection. A lost reply can leave the caller with an unknown outcome.
 
-## Side chats
+## Chat turns
 
-Use `send_chat_turn` when you need both a send acknowledgement and an assistant reply. Choose a side-chat ID and keep it for later turns. The broker must grant `chat.lookup`, `chat.subscribe`, `chat.send_text`, and `chat.unsubscribe` to the caller's UID.
+Use `send_chat_turn` when you need both a send acknowledgement and an assistant reply on a side chat. Choose a side-chat ID and keep it for later turns. The broker must grant `chat.lookup`, `chat.subscribe`, `chat.send_text`, and `chat.unsubscribe` to the caller's UID. For the main chat, call `start_chat_turn(&MediaDestination::Main, text, timeout)`. It needs the same grants except `chat.lookup`. The main chat is shared, so the turn attributes only the replies that follow its own message or link to it.
 
 ```rust
 use std::time::Duration;
@@ -94,13 +94,27 @@ let reply = turn.wait().await?;
 println!("{}", reply.text);
 ```
 
-On an existing thread, the SDK waits for subscription readiness before sending. On a new thread, the send creates the thread. Muse can finish the first reply before the subscription opens. Keep the acknowledgement if the wait expires or a catalog reconnect interrupts delivery. The SDK sends the text once. The supplied timeout covers lookup through reply, including time spent waiting for space on the connection.
+On the main chat or an existing thread, the SDK waits for subscription readiness before sending. On a new thread, the send creates the thread. Muse can finish the first reply before the subscription opens. Keep the acknowledgement if the wait expires or a catalog reconnect interrupts delivery. The SDK sends the text once. The supplied timeout covers lookup through reply, including time spent waiting for space on the connection.
+
+To show the reply while it streams, read `turn.updates()` before awaiting the result. Each view lists the attributed assistant messages in first-seen order. A message keeps its ID while its text grows and when a full-text correction replaces it. `bound` is false when only event order on a shared chat attributes the message. The follower never waits for this reader. A slow reader skips intermediate views, and the last view carries `end`. On a new side chat, a message whose start arrived before the subscription opened stays `Withheld`, with empty text, until Muse sends its full text. If the turn finishes first, it ends `Incomplete` instead of returning the tail as the reply. A message that a later event links to another user's message becomes `Retracted`, and the turn fails.
+
+```rust
+let mut updates = turn.updates();
+while let Some(view) = updates.changed().await {
+    for message in &view.messages {
+        render(&message.id, &message.text, message.state);
+    }
+    if let Some(end) = view.end {
+        println!("turn ended: {end:?}");
+    }
+}
+```
 
 An assistant can finish streaming text before Muse publishes the saved message. After task completion, the turn uses the saved text if it arrives during the three-second quiet period. An ordered stream close preserves a complete, correlated reply. A buffer overflow interrupts the turn because the client can no longer establish which events it missed.
 
 Each subscription buffers up to 64 events and charges their JSON values against a 2 MiB limit. On a busy shared chat, the turn also tracks which assistant message IDs belong to other users. If that history fills, each new reply must link to the acknowledged user message or to an assistant message already attributed to the turn.
 
-For a provider that only needs a receipt, call `client.send_chat_text(session_id, text)` inside its handler. Select the destination explicitly. Muse supplies no originating chat ID in the invocation.
+For a provider that only needs a receipt, call `client.send_chat_text(session_id, text)` inside its handler. Select the destination explicitly. Muse supplies no originating chat ID in the invocation. To reach the main chat, pass `MediaDestination::Main` to `client.send_chat_text_to` or `client.subscribe_chat_to`. A main-chat acknowledgement carries the main chat's own session ID. Use a UUID for a new side chat; Muse rejects other IDs.
 
 ## VM files and chat media
 
