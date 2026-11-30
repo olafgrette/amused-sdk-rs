@@ -96,7 +96,7 @@ println!("{}", reply.text);
 
 On the main chat or an existing thread, the SDK waits for subscription readiness before sending. On a new thread, the send creates the thread. Muse can finish the first reply before the subscription opens. Keep the acknowledgement if the wait expires or a catalog reconnect interrupts delivery. The SDK sends the text once. The supplied timeout covers lookup through reply, including time spent waiting for space on the connection.
 
-To show the reply while it streams, read `turn.updates()` before awaiting the result. Each view lists the attributed assistant messages in first-seen order. A message keeps its ID while its text grows and when a full-text correction replaces it. `bound` is false when only event order on a shared chat attributes the message. The follower never waits for this reader. A slow reader skips intermediate views, and the last view carries `end`.
+To show the reply while it streams, read `turn.updates()` before awaiting the result. Each view lists the attributed assistant messages in first-seen order. A message keeps its ID while its text grows and when a full-text correction replaces it. `bound` is false when only event order on a shared chat attributes the message. The follower never waits for this reader. A slow reader skips intermediate views, and the last view carries `end`. On a new side chat, a message whose start arrived before the subscription opened stays `Withheld`, with empty text, until Muse sends its full text. If the turn finishes first, it ends `Incomplete` instead of returning the tail as the reply. A message that a later event links to another user's message becomes `Retracted`, and the turn fails.
 
 ```rust
 let mut updates = turn.updates();

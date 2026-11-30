@@ -60,6 +60,12 @@ pub enum MessageState {
     Done,
     /// A display-ready saved row replaced the text.
     Final,
+    /// The message began before a fresh side chat's subscription opened.
+    /// Its text stays empty until a full-text replacement arrives.
+    Withheld,
+    /// A later event linked the message to another user message. The turn
+    /// ends with [`TurnEnd::Failed`]; remove the message.
+    Retracted,
 }
 
 /// Snapshot of one assistant message attributed to the turn.
@@ -87,6 +93,8 @@ pub enum TurnEnd {
     /// The deadline expired. On a side chat the turn created, the reply may
     /// have finished before the subscription opened.
     TimedOut { gap_possible: bool },
+    /// Muse finished while a message was still [`MessageState::Withheld`].
+    Incomplete,
     /// A protocol, attribution or limit error ended the turn.
     Failed(String),
 }
@@ -140,7 +148,9 @@ impl ChatTurn {
     /// a persisted final row takes precedence over completed streaming text.
     /// In its absence the follower waits for three seconds of quiet.
     /// A foreign parent on an already accepted assistant ID ends the wait
-    /// with [`ChatError::InvalidResponse`].
+    /// with [`ChatError::InvalidResponse`]. So does a finished turn whose
+    /// text began before a fresh side chat's subscription opened and never
+    /// received a full-text replacement.
     pub async fn wait(mut self) -> Result<ChatReply, ChatTurnError> {
         (&mut self.follower).await?
     }
@@ -240,6 +250,15 @@ struct Message {
     persisted: bool,
     rev: u64,
     bound: bool,
+    // True until the message's start or a full-text replacement shows that
+    // `text` holds the whole message. Only a fresh side chat can lose a start.
+    withheld: bool,
+    retracted: bool,
+    // The tracked message whose link admitted or attributed this one. A
+    // retraction of that message also retracts this one, unless a later
+    // event linked this message directly to the user message.
+    via: Option<String>,
+    direct: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -264,6 +283,7 @@ struct TurnState {
     finished: bool,
     last_activity: Instant,
     updates: watch::Sender<TurnView>,
+    incomplete: bool,
 }
 
 impl TurnState {
@@ -284,6 +304,7 @@ impl TurnState {
             finished: false,
             last_activity: Instant::now(),
             updates,
+            incomplete: false,
         }
     }
 
@@ -317,6 +338,7 @@ impl TurnState {
         self.publish();
         let end = match result {
             Ok(_) => TurnEnd::Completed,
+            Err(_) if self.incomplete => TurnEnd::Incomplete,
             Err(
                 ChatTurnError::Timeout | ChatTurnError::Chat(ChatError::Client(Error::Timeout)),
             ) => TurnEnd::TimedOut {
@@ -354,22 +376,34 @@ impl TurnState {
             if now >= deadline {
                 return Err(ChatTurnError::Timeout);
             }
+            // Publish once per drained batch, so a burst that never lets the
+            // queue empty still shows progress. Completion waits for the drain.
+            self.publish();
             if remaining > 0 {
                 continue;
             }
-            // Publish once per drained burst, before completion or a wait.
-            self.publish();
             let mut wake = deadline;
+            // A withheld message ends the turn as Incomplete even without text.
             if !self.busy
                 && self.running_tasks.is_empty()
                 && self.messages.iter().all(|m| m.done)
-                && self.messages.iter().any(|m| !m.text.trim().is_empty())
+                && self
+                    .messages
+                    .iter()
+                    .any(|m| m.withheld || !m.text.trim().is_empty())
             {
                 let quiet_at = self.last_activity + REPLY_QUIET;
                 // delta.message_done closes the live stream for a message.
                 // The persisted row can still correct its text after task end.
                 let persisted = self.messages.iter().all(|m| m.persisted);
                 if (self.finished && persisted) || (end.is_none() && now >= quiet_at) {
+                    if self.messages.iter().any(|m| m.withheld) {
+                        self.incomplete = true;
+                        return Err(ChatError::InvalidResponse(
+                            "assistant text began before the subscription opened",
+                        )
+                        .into());
+                    }
                     let text = self
                         .messages
                         .iter()
@@ -434,9 +468,11 @@ impl TurnState {
         } else if event["seq"].is_i64() {
             return Ok(());
         }
+        // A status's `id` names its task, never a message.
+        let status_event = matches!(name, "agent.status" | "task.status");
         let id = field(payload, "message_id")
             .or_else(|| field(event, "message_id"))
-            .or_else(|| field(payload, "id"));
+            .or_else(|| field(payload, "id").filter(|_| !status_event));
         if name == "message.user" {
             self.after_user = id.is_some_and(|id| self.is_user(id));
             return Ok(());
@@ -446,10 +482,29 @@ impl TurnState {
         let linked =
             parent.is_some_and(|p| self.is_user(p) || self.messages.iter().any(|m| m.id == p));
         let index = self.messages.iter().position(|m| Some(m.id.as_str()) == id);
-        let proven = parent
-            .is_some_and(|p| self.is_user(p) || self.messages.iter().any(|m| m.id == p && m.bound));
+        let user_parent = parent.is_some_and(|p| self.is_user(p));
+        let proven = user_parent
+            || parent.is_some_and(|p| self.messages.iter().any(|m| m.id == p && m.bound));
         let anchored = self.after_user && (!self.require_parent || id.is_none());
         let routed = anchored || linked || index.is_some();
+        // An event about a tracked message that names another user message
+        // disproves its attribution, whether it is a message or a status.
+        if let (Some(i), Some(p)) = (index, parent) {
+            if Some(p) != id && !linked && payload["role"] != "user" {
+                return Err(self.retract(i));
+            }
+            // A status linking a tracked message to our user message proves
+            // it on its own, as a direct message link does.
+            if status_event && user_parent {
+                let message = &mut self.messages[i];
+                message.via = None;
+                message.direct = true;
+                if !message.bound {
+                    message.bound = true;
+                    message.rev += 1;
+                }
+            }
+        }
         match name {
             "agent.status" | "task.status"
                 if routed
@@ -470,12 +525,6 @@ impl TurnState {
                 // A fresh thread can miss that start in the first-send gap.
                 let self_parent = parent == Some(id);
                 if parent.is_some() && !self_parent && !linked {
-                    if index.is_some() {
-                        return Err(ChatError::InvalidResponse(
-                            "conflicting parent for a tracked assistant message",
-                        )
-                        .into());
-                    }
                     self.exclude(id, Exclusion::ForeignParent);
                     return Ok(());
                 }
@@ -509,16 +558,31 @@ impl TurnState {
                             persisted: false,
                             rev: 0,
                             bound: self.fresh,
+                            withheld: self.fresh && name != "delta.message_start",
+                            retracted: false,
+                            via: None,
+                            direct: false,
                         });
                         self.messages.last_mut().unwrap()
                     }
                 };
+                if let Some(p) = parent.filter(|p| *p != id && linked) {
+                    if user_parent {
+                        message.via = None;
+                        message.direct = true;
+                    } else if !message.direct && message.via.is_none() {
+                        message.via = Some(p.to_owned());
+                    }
+                }
                 let mut changed = message.rev == 0;
                 if proven && !message.bound {
                     message.bound = true;
                     changed = true;
                 }
-                if message.update(name, payload)? || changed {
+                let state = message.state();
+                let text_changed = message.update(name, payload)?;
+                // Text hidden by `withheld` is not a published change.
+                if changed || message.state() != state || (text_changed && !message.withheld) {
                     message.rev += 1;
                 }
                 self.last_activity = Instant::now();
@@ -526,6 +590,31 @@ impl TurnState {
             _ => (),
         }
         Ok(())
+    }
+
+    /// Retract a tracked message and every message attributed through it.
+    /// The final view publishes the retractions with the failure.
+    fn retract(&mut self, index: usize) -> ChatTurnError {
+        let mut gone = vec![self.messages[index].id.clone()];
+        loop {
+            let mut grew = false;
+            for message in &mut self.messages {
+                let disproved = gone.contains(&message.id)
+                    || message.via.as_ref().is_some_and(|via| gone.contains(via));
+                if disproved && !message.retracted {
+                    message.retracted = true;
+                    message.rev += 1;
+                    if !gone.contains(&message.id) {
+                        gone.push(message.id.clone());
+                    }
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        ChatError::InvalidResponse("conflicting parent for a tracked assistant message").into()
     }
 
     fn status(&mut self, name: &str, payload: &Value, linked: bool) -> Result<(), ChatTurnError> {
@@ -595,7 +684,11 @@ fn remember(ids: &mut HashSet<String>, id: &str, kind: &'static str) -> Result<(
 
 impl Message {
     fn state(&self) -> MessageState {
-        if self.persisted {
+        if self.retracted {
+            MessageState::Retracted
+        } else if self.withheld {
+            MessageState::Withheld
+        } else if self.persisted {
             MessageState::Final
         } else if self.done {
             MessageState::Done
@@ -608,7 +701,11 @@ impl Message {
         ReplyMessage {
             id: self.id.clone(),
             rev: self.rev,
-            text: self.text.clone(),
+            text: if self.withheld || self.retracted {
+                String::new()
+            } else {
+                self.text.clone()
+            },
             state: self.state(),
             bound: self.bound,
         }
@@ -616,7 +713,7 @@ impl Message {
 
     /// Apply one message event and report whether its text or state changed.
     fn update(&mut self, name: &str, payload: &Value) -> Result<bool, ChatTurnError> {
-        let before = (self.text.len(), self.done, self.persisted);
+        let before = (self.text.len(), self.done, self.persisted, self.withheld);
         let mut replaced = false;
         match name {
             "delta.text_append" if !self.done => {
@@ -657,23 +754,29 @@ impl Message {
                 }
                 self.done |= name == "delta.message_done" || ready_row;
                 self.persisted |= ready_row && replacement.is_some();
+                // A draft row can hold partial text; only a done event or a
+                // display-ready row shows that the message is whole.
+                self.withheld &=
+                    !(replacement.is_some() && (name == "delta.message_done" || ready_row));
             }
             _ => {}
         }
-        Ok(replaced || before != (self.text.len(), self.done, self.persisted))
+        let after = (self.text.len(), self.done, self.persisted, self.withheld);
+        Ok(replaced || before != after)
     }
 }
 
+/// Append all of `text` or none of it, so a rejected event leaves the text
+/// that was already published.
 fn append_text(out: &mut String, text: &str) -> Result<(), ChatTurnError> {
-    for ch in text
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
-    {
-        if out.len() + ch.len_utf8() > MAX_TEXT_BYTES {
-            return Err(ChatTurnError::Limit("reply text bytes"));
-        }
-        out.push(ch);
+    let kept = || {
+        text.chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
+    };
+    if out.len() + kept().map(char::len_utf8).sum::<usize>() > MAX_TEXT_BYTES {
+        return Err(ChatTurnError::Limit("reply text bytes"));
     }
+    out.extend(kept());
     Ok(())
 }
 
