@@ -26,8 +26,9 @@ use crate::chat::{
 use crate::error::{Error, RpcError, WireError};
 use crate::pipe::{PipeReader, PipeWriter};
 use crate::rpc::{
-    format_peer_id, parse_prefixed_id, HelloResult, InvokeRequest, JsonRpcMessage, Notification,
-    ProviderDescription, Role, TransferOpenParams, TransferOpenResult, PROTOCOL_VERSION,
+    format_peer_id, parse_prefixed_id, HelloResult, InvokeRequest, JsonRpcMessage,
+    MediaDestination, Notification, ProviderDescription, Role, TransferOpenParams,
+    TransferOpenResult, PROTOCOL_VERSION,
 };
 use crate::transfer::{
     ManagedTransfer, TransferError, TransferProgress, TransferRoute, MAX_BYTE_COUNT, MAX_TRANSFERS,
@@ -374,10 +375,7 @@ impl SharedState {
             }
             return false;
         }
-        let Some(session) = params["session_id"]
-            .as_str()
-            .filter(|_| params["main"] == false)
-        else {
+        let Some(session) = chat::named_destination(params) else {
             return false;
         };
         let (typed, raw) = self.open_counts(session);
@@ -605,8 +603,7 @@ impl Client {
             .ok_or(Error::Usage("request timeout is too large"))
     }
 
-    fn check_chat_send(&self, session: &str, text: &str) -> Result<(), Error> {
-        chat::check_session(session)?;
+    fn check_chat_send(&self, text: &str) -> Result<(), Error> {
         self.state.check_granted("chat.send_text")?;
         if text.trim().is_empty() || text.len() > 64 * 1024 {
             return Err(Error::Usage("invalid chat text (empty or exceeds 64 KiB)"));
@@ -615,7 +612,8 @@ impl Client {
     }
 
     pub(crate) fn check_chat_turn(&self, session: &str, text: &str) -> Result<(), ChatError> {
-        self.check_chat_send(session, text)?;
+        chat::check_session(session)?;
+        self.check_chat_send(text)?;
         for operation in ["chat.lookup", "chat.subscribe", "chat.unsubscribe"] {
             self.state.check_granted(operation)?;
         }
@@ -654,34 +652,45 @@ impl Client {
             .ok_or(ChatError::InvalidResponse("missing boolean exists"))
     }
 
-    /// Send once. After enqueue, cancellation or a lost or invalid
-    /// acknowledgement can leave the outcome unknown.
+    /// Send once to a side chat. See [`Client::send_chat_text_to`].
     pub async fn send_chat_text(
         &self,
         session: &str,
         text: &str,
     ) -> Result<ChatAck, ChatSendError> {
-        let deadline = self
-            .default_chat_deadline()
-            .map_err(ChatSendError::NotSent)?;
-        self.send_chat_text_until(session, text, deadline, None)
+        self.send_chat_text_to(&MediaDestination::SideChat(session.to_owned()), text)
             .await
     }
 
+    /// Send once to the named destination. After enqueue, cancellation or a
+    /// lost or invalid acknowledgement can leave the outcome unknown.
+    pub async fn send_chat_text_to(
+        &self,
+        to: &MediaDestination,
+        text: &str,
+    ) -> Result<ChatAck, ChatSendError> {
+        let key = chat::destination_key(to).map_err(ChatSendError::NotSent)?;
+        let deadline = self
+            .default_chat_deadline()
+            .map_err(ChatSendError::NotSent)?;
+        self.send_chat_text_until(key, text, deadline, None).await
+    }
+
+    /// `key` is a checked destination key from [`chat::destination_key`].
     pub(crate) async fn send_chat_text_until(
         &self,
-        session: &str,
+        key: &str,
         text: &str,
         deadline: Instant,
         existing: Option<&ChatSubscription>,
     ) -> Result<ChatAck, ChatSendError> {
-        self.check_chat_send(session, text)
-            .map_err(ChatSendError::NotSent)?;
-        let params = json!({"session_id":session,"text":text});
+        self.check_chat_send(text).map_err(ChatSendError::NotSent)?;
+        let mut params = chat::destination_params(key);
+        params["text"] = Value::String(text.to_owned());
         let value = self
             .send_text_rpc_until(&params, deadline, existing)
             .await?;
-        ChatAck::parse(value, session).map_err(ChatSendError::OutcomeUnknown)
+        ChatAck::parse(value, key).map_err(ChatSendError::OutcomeUnknown)
     }
 
     pub(crate) async fn send_text_rpc_until(
@@ -719,20 +728,32 @@ impl Client {
             .map_err(ChatSendError::after_enqueue)
     }
 
-    /// Open a bounded stream for one side chat and await broker readiness.
+    /// Subscribe to a side chat. See [`Client::subscribe_chat_to`].
+    pub async fn subscribe_chat(&self, session: &str) -> Result<ChatSubscription, ChatError> {
+        self.subscribe_chat_to(&MediaDestination::SideChat(session.to_owned()))
+            .await
+    }
+
+    /// Open a bounded stream for one destination and await broker readiness.
     /// The request timeout includes enqueue, the reply and the ready notice.
     /// A connection admits up to 32 opening, active or retiring streams. Each
     /// stream buffers up to 64 events with a 2 MiB budget for JSON values.
     /// Overflow ends it with [`ChatError::SlowConsumer`].
     /// Both `chat.subscribe` and `chat.unsubscribe` must be granted.
-    pub async fn subscribe_chat(&self, session: &str) -> Result<ChatSubscription, ChatError> {
+    /// A main-chat stream delivers every event the broker forwards for it.
+    pub async fn subscribe_chat_to(
+        &self,
+        to: &MediaDestination,
+    ) -> Result<ChatSubscription, ChatError> {
+        let key = chat::destination_key(to)?;
         let stream = self
-            .subscribe_chat_until(session, self.default_chat_deadline()?)
+            .subscribe_chat_until(key, self.default_chat_deadline()?)
             .await?;
         stream.check_open()?;
         Ok(stream)
     }
 
+    /// `session` is a checked destination key from [`chat::destination_key`].
     pub(crate) async fn subscribe_chat_until(
         &self,
         session: &str,
@@ -741,7 +762,6 @@ impl Client {
         if Instant::now() >= deadline {
             return Err(Error::Timeout.into());
         }
-        chat::check_session(session)?;
         self.state.check_granted("chat.subscribe")?;
         self.state.check_granted("chat.unsubscribe")?;
         let permit = Arc::clone(&self.state.chat_slots)
@@ -750,7 +770,7 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout_at(deadline, async {
             let reserved = self
-                .reserve_request("chat.subscribe", &json!({"session_id":session}))
+                .reserve_request("chat.subscribe", &chat::destination_params(session))
                 .await?;
             let entry = PendingEntry::ChatSubscribe(ChatOpen::new(session, permit, tx));
             self.enqueue_reserved(reserved, entry, Some(deadline), None)?;
@@ -866,9 +886,12 @@ impl Client {
         self.state.check_granted(method)?;
         let (tx, rx) = oneshot::channel();
         tokio::time::timeout(timeout, async {
+            let raw_open = (method == "chat.subscribe")
+                .then(|| chat::requested_destination(&params))
+                .flatten();
             let entry = match method {
-                "chat.subscribe" if params["session_id"].is_string() => PendingEntry::RawChatOpen {
-                    session: params["session_id"].as_str().unwrap().to_owned(),
+                "chat.subscribe" if raw_open.is_some() => PendingEntry::RawChatOpen {
+                    session: raw_open.unwrap().to_owned(),
                     tx,
                 },
                 "chat.unsubscribe" if params["subscription_id"].is_string() => {

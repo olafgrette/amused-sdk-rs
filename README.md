@@ -100,7 +100,7 @@ An assistant can finish streaming text before Muse publishes the saved message. 
 
 Each subscription buffers up to 64 events and charges their JSON values against a 2 MiB limit. On a busy shared chat, the turn also tracks which assistant message IDs belong to other users. If that history fills, each new reply must link to the acknowledged user message or to an assistant message already attributed to the turn.
 
-For a provider that only needs a receipt, call `client.send_chat_text(session_id, text)` inside its handler. Select the destination explicitly. Muse supplies no originating chat ID in the invocation.
+For a provider that only needs a receipt, call `client.send_chat_text(session_id, text)` inside its handler. Select the destination explicitly. Muse supplies no originating chat ID in the invocation. To reach the main chat, pass `MediaDestination::Main` to `client.send_chat_text_to` or `client.subscribe_chat_to`. A main-chat acknowledgement carries the main chat's own session ID. Use a UUID for a new side chat; Muse rejects other IDs.
 
 ## VM files and chat media
 
